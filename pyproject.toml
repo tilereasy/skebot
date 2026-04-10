@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skebot-launcher"
+version = "0.1.0"
+description = "Interactive launcher profile builder for a local Ollama server"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+skebot-launcher = "skebot_launcher.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "skebot-launcher" }
+
+[tool.setuptools.packages.find]
+where = ["skebot-launcher"]
