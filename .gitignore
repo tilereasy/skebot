@@ -1,0 +1,8 @@
+__pycache__/
+.venv
+*.egg-info
+build
+dist
+models/
+skebot-launcher/profiles/*.json
+misc/
