@@ -357,6 +357,7 @@ class WorkflowStage(StrEnum):
     TEST_REVIEW = "test_review"
     TEST_GENERATION = "test_generation"
     EXECUTION = "execution"
+    REPAIR_ANALYSIS = "repair_analysis"
     REPAIR_GENERATION = "repair_generation"
     USER_CLARIFICATION = "user_clarification"
     COMPLETED = "completed"
