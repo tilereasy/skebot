@@ -8,9 +8,11 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, field_validator, model_validator
+from skebot_core.iteration_policy import budget_for_level_name
 
 
 NonEmptyString = Annotated[str, Field(min_length=1)]
+MEDIUM_COMPLEXITY_BUDGET = budget_for_level_name("medium")
 
 
 TASK_ENVELOPE_EXAMPLE = {
@@ -111,10 +113,10 @@ REVIEW_DECISION_EXAMPLE = {
 COMPLEXITY_ESTIMATE_EXAMPLE = {
     "level": "medium",
     "score": 58,
-    "max_total_iterations": 4,
-    "max_code_repairs": 2,
-    "max_contract_regenerations": 1,
-    "max_test_regenerations": 1,
+    "max_total_iterations": MEDIUM_COMPLEXITY_BUDGET.max_total_iterations,
+    "max_code_repairs": MEDIUM_COMPLEXITY_BUDGET.max_code_repairs,
+    "max_contract_regenerations": MEDIUM_COMPLEXITY_BUDGET.max_contract_regenerations,
+    "max_test_regenerations": MEDIUM_COMPLEXITY_BUDGET.max_test_regenerations,
     "notes": "Есть контекст исполнения и возможны edge cases по типам данных",
 }
 
@@ -541,9 +543,9 @@ class ComplexityEstimate(SchemaModel):
     @model_validator(mode="after")
     def validate_iteration_budget(self) -> ComplexityEstimate:
         max_by_level = {
-            ComplexityLevel.SIMPLE: 2,
-            ComplexityLevel.MEDIUM: 4,
-            ComplexityLevel.HARD: 5,
+            ComplexityLevel.SIMPLE: budget_for_level_name("simple").max_total_iterations,
+            ComplexityLevel.MEDIUM: budget_for_level_name("medium").max_total_iterations,
+            ComplexityLevel.HARD: budget_for_level_name("hard").max_total_iterations,
         }
         allowed_limit = max_by_level[self.level]
         if self.max_total_iterations > allowed_limit:

@@ -1,7 +1,7 @@
 from uuid import UUID
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, NonNegativeInt
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt
 
 from skebot_core.app_factory import create_app
 from skebot_core.artifact_store import ArtifactStoreNotFoundError, SQLiteArtifactStore
@@ -12,7 +12,16 @@ from skebot_core.contract_reviewer import ContractReviewer
 from skebot_core.executor_client import ExecutorHTTPClient
 from skebot_core.llm_adapter import OllamaLLMAdapter
 from skebot_core.orchestrator import OrchestrationResult, PipelineOrchestrator
-from skebot_core.schemas import AgentEventStatus, TaskEnvelope, WorkflowStage
+from skebot_core.schemas import (
+    AgentEventStatus,
+    CodeCandidate,
+    Contract,
+    RepairBrief,
+    ReviewDecision,
+    RootCause,
+    TaskEnvelope,
+    WorkflowStage,
+)
 from skebot_core.test_planner import TestPlanner
 from skebot_core.test_plan_reviewer import TestPlanReviewer
 from skebot_core.tester import Tester
@@ -26,6 +35,13 @@ class PipelineRunResponse(BaseModel):
     current_stage: WorkflowStage
     iteration_count: NonNegativeInt
     stop_reason: str
+
+
+class GenerateResponse(PipelineRunResponse):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+
+    code: str | None = None
+    suggestions: list[str] = Field(default_factory=list)
 
 
 app = create_app("backend-orchestrator")
@@ -77,6 +93,13 @@ def _get_latest_task_envelope(job_id: str) -> TaskEnvelope:
     return TaskEnvelope.model_validate(artifacts[-1].payload_json)
 
 
+def _get_latest_artifact_model(job_id: UUID | str, artifact_type: str, model_type):
+    artifacts = app.state.artifact_store.list_job_artifacts(job_id, artifact_type=artifact_type)
+    if not artifacts:
+        return None
+    return model_type.model_validate(artifacts[-1].payload_json)
+
+
 def _serialize_pipeline_result(result: OrchestrationResult) -> PipelineRunResponse:
     return PipelineRunResponse(
         job_id=result.job_id,
@@ -85,6 +108,83 @@ def _serialize_pipeline_result(result: OrchestrationResult) -> PipelineRunRespon
         iteration_count=result.iteration_count,
         stop_reason=result.stop_reason,
     )
+
+
+@app.post(
+    "/generate",
+    response_model=GenerateResponse,
+    tags=["generation"],
+    summary="Run full pipeline and return final code plus user suggestions",
+    operation_id="generate",
+)
+async def generate_code(task: TaskEnvelope) -> GenerateResponse:
+    result = app.state.orchestrator.start_job(task)
+    pipeline = _serialize_pipeline_result(result)
+    candidate = _get_latest_artifact_model(result.job_id, "code_candidate", CodeCandidate)
+    suggestions = _build_generate_suggestions(result.job_id)
+    return GenerateResponse(
+        job_id=pipeline.job_id,
+        status=pipeline.status,
+        current_stage=pipeline.current_stage,
+        iteration_count=pipeline.iteration_count,
+        stop_reason=pipeline.stop_reason,
+        code=candidate.code if candidate is not None else None,
+        suggestions=suggestions,
+    )
+
+
+def _build_generate_suggestions(job_id: UUID | str) -> list[str]:
+    contract = _get_latest_artifact_model(job_id, "contract", Contract)
+    contract_review = _get_latest_artifact_model(job_id, "contract_review_decision", ReviewDecision)
+    test_review = _get_latest_artifact_model(job_id, "test_plan_review_decision", ReviewDecision)
+    repair_brief = _get_latest_artifact_model(job_id, "repair_brief", RepairBrief)
+    suggestions: list[str] = []
+
+    if contract is not None:
+        suggestions.extend(f"Уточните недостающие данные: {item}" for item in contract.missing_information)
+        suggestions.extend(contract.clarification_questions)
+        if contract.edge_cases:
+            preview = "; ".join(contract.edge_cases[:2])
+            suggestions.append(f"Зафиксируйте ожидаемое поведение на edge cases: {preview}.")
+        if any(output.format == "json_lua_binding" for output in contract.outputs):
+            output_names = ", ".join(output.name for output in contract.outputs)
+            suggestions.append(
+                f"Если важен формат lowcode binding, указывайте output key и формат результата явно: {output_names}."
+            )
+
+    for review in (contract_review, test_review):
+        if review is None:
+            continue
+        suggestions.extend(f"Добавьте в постановку явное требование: {item}" for item in review.missing_requirements)
+        suggestions.extend(f"Сделайте требование конкретнее: {item}" for item in review.weakened_requirements)
+        suggestions.extend(review.clarification_questions)
+
+    if repair_brief is not None:
+        if repair_brief.suspected_root_cause == RootCause.CODE:
+            suggestions.extend(
+                f"Чтобы сократить repair-итерации, заранее уточняйте: {item}" for item in repair_brief.fix_targets
+            )
+        elif repair_brief.suspected_root_cause == RootCause.TASK:
+            suggestions.extend(repair_brief.clarification_questions)
+        elif repair_brief.suspected_root_cause == RootCause.EXECUTOR:
+            suggestions.append("Проверьте доступность локального runtime и инфраструктурных зависимостей.")
+
+    if not suggestions:
+        suggestions.append("Добавьте пример входа и ожидаемого результата, чтобы сократить число итераций.")
+
+    return _dedupe_preserve_order(suggestions)[:5]
+
+
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        normalized = item.strip()
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        result.append(normalized)
+    return result
 
 
 @app.post(

@@ -57,6 +57,23 @@ def build_code_generation_prompt(task_prompt: str) -> str:
     return f"{CODE_PROMPT_PREFIX}\n\nTask:\n{task_prompt.strip()}"
 
 
+def build_generate_endpoint_prompt(prompt: str) -> str:
+    return f"""
+Ты backend endpoint `/generate`.
+Твоя задача: по тексту пользователя вернуть только готовый Lua-код.
+
+Правила:
+- верни только код без markdown fences, пояснений и prose;
+- ориентируйся на Lua 5.5;
+- если пользователь описал функцию, верни полную реализацию функции;
+- если задача сформулирована кратко, выбери минимальную корректную реализацию;
+- не добавляй внешний JSON, комментарии или служебный текст, если это не часть самого кода.
+
+Задача:
+{prompt.strip()}
+""".strip()
+
+
 def build_contract_builder_prompt(
     *,
     task: TaskEnvelope,
@@ -285,6 +302,7 @@ __all__ = [
     "JSON_PROMPT_PREFIX",
     "JSON_REPAIR_PROMPT_TEMPLATE",
     "build_code_generation_prompt",
+    "build_generate_endpoint_prompt",
     "build_contract_builder_prompt",
     "build_contract_reviewer_prompt",
     "build_json_generation_prompt",

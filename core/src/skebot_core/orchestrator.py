@@ -20,6 +20,11 @@ from skebot_core.coder import CodeEditContext, Coder
 from skebot_core.contract_builder import ContractBuilder
 from skebot_core.contract_reviewer import ContractReviewer
 from skebot_core.executor_client import ExecutorClient
+from skebot_core.iteration_policy import (
+    DEFAULT_COMPLEXITY_LEVEL_NAME,
+    ORCHESTRATOR_MAX_STAGE_STEPS,
+    budget_for_level_name,
+)
 from skebot_core.schemas import (
     AgentEventStatus,
     ClarificationRequest,
@@ -63,7 +68,7 @@ class OrchestratorConfig(BaseModel):
     generated_suite_artifact_type: str = "generated_test_suite"
     repair_brief_artifact_type: str = "repair_brief"
     clarification_artifact_type: str = "clarification_request"
-    max_stage_steps: int = Field(default=32, ge=1)
+    max_stage_steps: int = Field(default=ORCHESTRATOR_MAX_STAGE_STEPS, ge=1)
     enable_stage_prints: bool = True
 
 
@@ -1055,13 +1060,14 @@ class PipelineOrchestrator:
         artifacts = self._artifact_store.list_job_artifacts(job_id, artifact_type=self._config.complexity_artifact_type)
         if artifacts:
             return ComplexityEstimate.model_validate(artifacts[-1].payload_json)
+        fallback_budget = budget_for_level_name(DEFAULT_COMPLEXITY_LEVEL_NAME)
         return ComplexityEstimate(
-            level=ComplexityLevel.SIMPLE,
+            level=ComplexityLevel(DEFAULT_COMPLEXITY_LEVEL_NAME),
             score=25,
-            max_total_iterations=2,
-            max_code_repairs=1,
-            max_contract_regenerations=1,
-            max_test_regenerations=1,
+            max_total_iterations=fallback_budget.max_total_iterations,
+            max_code_repairs=fallback_budget.max_code_repairs,
+            max_contract_regenerations=fallback_budget.max_contract_regenerations,
+            max_test_regenerations=fallback_budget.max_test_regenerations,
             notes="Complexity estimate fallback for orchestrator.",
         )
 

@@ -68,7 +68,7 @@ class ReviewDecisionValidationTest(unittest.TestCase):
 class ComplexityValidationTest(unittest.TestCase):
     def test_medium_complexity_cannot_exceed_iteration_cap(self) -> None:
         payload = copy.deepcopy(COMPLEXITY_ESTIMATE_EXAMPLE)
-        payload["max_total_iterations"] = 5
+        payload["max_total_iterations"] = 151
 
         with self.assertRaises(ValidationError):
             ComplexityEstimate.model_validate(payload)

@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from skebot_core.artifact_store import SQLiteArtifactStore
+from skebot_core.iteration_policy import budget_for_level_name
 from skebot_core.llm_adapter import GenerationSettings, LLMAdapter, LLMAdapterError
 from skebot_core.prompts import build_contract_reviewer_prompt
 from skebot_core.schemas import (
@@ -636,12 +637,13 @@ class ContractReviewer:
         return ReviewDecisionType.APPROVE
 
     def _budgets_for_level(self, level: ComplexityLevel) -> tuple[int, int, int, int]:
-        mapping = {
-            ComplexityLevel.SIMPLE: (2, 1, 1, 1),
-            ComplexityLevel.MEDIUM: (4, 2, 1, 1),
-            ComplexityLevel.HARD: (5, 2, 2, 2),
-        }
-        return mapping[level]
+        budget = budget_for_level_name(level.value)
+        return (
+            budget.max_total_iterations,
+            budget.max_code_repairs,
+            budget.max_contract_regenerations,
+            budget.max_test_regenerations,
+        )
 
     def _base_complexity_delta(self, task: TaskEnvelope, contract: Contract) -> int:
         prompt_lc = task.user_prompt.casefold()
