@@ -283,6 +283,7 @@ class SchemaModel(BaseModel):
 
 
 class TaskMode(StrEnum):
+    PLAIN_LUA = "plain_lua"
     LOWCODE_BINDING = "lowcode_binding"
 
 

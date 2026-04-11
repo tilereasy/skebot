@@ -9,6 +9,16 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        lua5.4 \
+        luarocks \
+        gcc \
+        make \
+        liblua5.4-dev \
+    && luarocks install luacheck \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN useradd --create-home --shell /bin/bash skebot
 
 COPY src ./src

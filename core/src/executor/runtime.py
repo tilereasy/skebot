@@ -1,0 +1,623 @@
+"""Execution runtime for Lua-based generated test suites."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt
+
+from skebot_core.artifact_store import SQLiteArtifactStore
+from skebot_core.schemas import (
+    AgentEventStatus,
+    CodeCandidate,
+    ExecutionResult,
+    ExecutionStatus,
+    FailureEntry,
+    FailureKind,
+    GeneratedTestSuite,
+    RuntimeErrorEntry,
+    TaskMode,
+    WorkflowStage,
+)
+
+
+logger = logging.getLogger(__name__)
+
+LOWCODE_BLOCK_RE = re.compile(r"^lua\{(.*)\}lua$", re.DOTALL)
+SUMMARY_RE = re.compile(r"SUMMARY\s+passed=(\d+)\s+failed=(\d+)\s+total=(\d+)")
+PASS_RE = re.compile(r"^PASS\s+(\S+)\b")
+FAIL_RE = re.compile(r"^FAIL\s+(\S+)\s+(.*)$")
+CASE_ID_RE = re.compile(r'\["case_id"\]\s*=\s*"([^"]+)"')
+
+
+class ExecutionMode(StrEnum):
+    PLAIN_LUA = "plain_lua"
+    LOWCODE_BINDING = "lowcode_binding"
+
+
+class ExecutorConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    workdir_root: str = "/app/data/executor-workdir"
+    default_timeout_seconds: PositiveInt = 5
+    default_memory_limit_mb: PositiveInt = 256
+    lua_binary: str = "lua"
+    luac_binary: str = "luac"
+    luacheck_binary: str = "luacheck"
+    keep_workdirs: bool = False
+
+    @classmethod
+    def from_env(cls) -> ExecutorConfig:
+        return cls(
+            workdir_root=os.getenv("EXECUTOR_WORKDIR_ROOT", cls.model_fields["workdir_root"].default),
+            default_timeout_seconds=_positive_int_from_env(
+                "EXECUTOR_TIMEOUT_SECONDS",
+                cls.model_fields["default_timeout_seconds"].default,
+            ),
+            default_memory_limit_mb=_positive_int_from_env(
+                "EXECUTOR_MEMORY_LIMIT_MB",
+                cls.model_fields["default_memory_limit_mb"].default,
+            ),
+            lua_binary=os.getenv("EXECUTOR_LUA_BINARY", cls.model_fields["lua_binary"].default),
+            luac_binary=os.getenv("EXECUTOR_LUAC_BINARY", cls.model_fields["luac_binary"].default),
+            luacheck_binary=os.getenv("EXECUTOR_LUACHECK_BINARY", cls.model_fields["luacheck_binary"].default),
+            keep_workdirs=_bool_from_env("EXECUTOR_KEEP_WORKDIRS", cls.model_fields["keep_workdirs"].default),
+        )
+
+
+class ExecuteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code_candidate: CodeCandidate
+    test_suite: GeneratedTestSuite
+    mode: ExecutionMode | None = None
+    job_id: UUID | None = None
+    timeout_seconds: PositiveInt | None = None
+    memory_limit_mb: PositiveInt | None = None
+    keep_workdir: bool = False
+
+
+class ExecutionPreparationError(RuntimeError):
+    """Raised when the execution payload cannot be prepared."""
+
+
+@dataclass(slots=True)
+class PreparedCandidate:
+    entry_argument: str
+    syntax_targets: list[tuple[str, Path]]
+
+
+@dataclass(slots=True)
+class CommandOutcome:
+    returncode: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+
+
+class ExecutorService:
+    """Materializes a per-job Lua sandbox and returns ExecutionResult."""
+
+    def __init__(
+        self,
+        artifact_store: SQLiteArtifactStore | None = None,
+        config: ExecutorConfig | None = None,
+    ) -> None:
+        self._artifact_store = artifact_store
+        self._config = config or ExecutorConfig.from_env()
+
+    def execute(self, request: ExecuteRequest) -> ExecutionResult:
+        execution_id = uuid4()
+        started_at = time.perf_counter()
+        workdir = self._create_workdir(request.job_id, execution_id)
+        keep_workdir = request.keep_workdir or self._config.keep_workdirs
+        case_ids = self._extract_case_ids(request.test_suite)
+        timeout_seconds = int(request.timeout_seconds or self._config.default_timeout_seconds)
+        memory_limit_mb = int(request.memory_limit_mb or self._config.default_memory_limit_mb)
+        resolved_mode = request.mode or self._mode_from_candidate(request.code_candidate)
+
+        stdout = ""
+        stderr = ""
+        result: ExecutionResult
+
+        try:
+            self._materialize_suite(request.test_suite, workdir)
+            prepared = self._prepare_candidate(request.code_candidate, resolved_mode, workdir)
+            preflight = self._run_preflight(prepared, workdir)
+            command = [
+                self._config.lua_binary,
+                request.test_suite.entrypoint,
+                prepared.entry_argument,
+            ]
+            outcome = self._run_command(
+                command,
+                cwd=workdir,
+                timeout_seconds=timeout_seconds,
+                memory_limit_mb=memory_limit_mb,
+            )
+            stdout = self._merge_output(preflight.stdout, outcome.stdout)
+            stderr = self._merge_output(preflight.stderr, outcome.stderr)
+            result = self._build_execution_result(
+                execution_id=execution_id,
+                code_candidate=request.code_candidate,
+                test_suite=request.test_suite,
+                case_ids=case_ids,
+                stdout=stdout,
+                stderr=stderr,
+                outcome=outcome,
+                duration_ms=int((time.perf_counter() - started_at) * 1000),
+                timeout_seconds=timeout_seconds,
+            )
+        except ExecutionPreparationError as exc:
+            stderr = str(exc)
+            result = self._build_preparation_failure(
+                execution_id=execution_id,
+                code_candidate=request.code_candidate,
+                test_suite=request.test_suite,
+                case_ids=case_ids,
+                message=str(exc),
+                duration_ms=int((time.perf_counter() - started_at) * 1000),
+            )
+        finally:
+            if not keep_workdir:
+                shutil.rmtree(workdir, ignore_errors=True)
+
+        self._persist_result(request.job_id, result)
+        logger.info(
+            "executor_finished execution_id=%s job_id=%s mode=%s status=%s passed=%s failed=%s",
+            execution_id,
+            request.job_id,
+            resolved_mode.value,
+            result.status.value,
+            result.tests_passed,
+            result.tests_failed,
+        )
+        return result
+
+    def _create_workdir(self, job_id: UUID | None, execution_id: UUID) -> Path:
+        root = Path(self._config.workdir_root)
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            fallback_root = Path("/tmp/skebot-executor")
+            fallback_root.mkdir(parents=True, exist_ok=True)
+            logger.warning("executor_workdir_fallback configured_root=%s fallback_root=%s", root, fallback_root)
+            root = fallback_root
+        workdir = root / (str(job_id) if job_id is not None else "ad-hoc") / str(execution_id)
+        workdir.mkdir(parents=True, exist_ok=False)
+        return workdir
+
+    def _materialize_suite(self, test_suite: GeneratedTestSuite, workdir: Path) -> None:
+        paths = {item.path for item in test_suite.files}
+        if test_suite.entrypoint not in paths:
+            raise ExecutionPreparationError(
+                f"GeneratedTestSuite does not contain entrypoint file {test_suite.entrypoint}"
+            )
+        for generated_file in test_suite.files:
+            target_path = workdir / generated_file.path
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(generated_file.content, encoding="utf-8")
+
+    def _prepare_candidate(
+        self,
+        code_candidate: CodeCandidate,
+        mode: ExecutionMode,
+        workdir: Path,
+    ) -> PreparedCandidate:
+        if mode == ExecutionMode.PLAIN_LUA:
+            candidate_path = workdir / "candidate.lua"
+            candidate_path.write_text(code_candidate.code, encoding="utf-8")
+            return PreparedCandidate(
+                entry_argument=candidate_path.name,
+                syntax_targets=[("candidate", candidate_path)],
+            )
+
+        if mode != ExecutionMode.LOWCODE_BINDING:
+            raise ExecutionPreparationError(f"Unsupported execution mode: {mode}")
+
+        candidate_path = workdir / "candidate.json"
+        candidate_path.write_text(code_candidate.code, encoding="utf-8")
+
+        try:
+            payload = json.loads(code_candidate.code)
+        except json.JSONDecodeError as exc:
+            raise ExecutionPreparationError(f"lowcode_binding payload is not valid JSON: {exc}") from exc
+
+        if not isinstance(payload, dict) or not payload:
+            raise ExecutionPreparationError("lowcode_binding payload must be a non-empty JSON object")
+
+        bindings_dir = workdir / "bindings"
+        bindings_dir.mkdir(parents=True, exist_ok=True)
+        syntax_targets: list[tuple[str, Path]] = []
+
+        for binding_key, binding_value in payload.items():
+            if not isinstance(binding_value, str):
+                raise ExecutionPreparationError(
+                    f"lowcode binding {binding_key!r} must be a string with lua{{...}}lua wrapper"
+                )
+            match = LOWCODE_BLOCK_RE.match(binding_value)
+            if match is None:
+                raise ExecutionPreparationError(
+                    f"lowcode binding {binding_key!r} must use lua{{...}}lua wrapper"
+                )
+            binding_path = bindings_dir / f"{self._slugify(binding_key)}.lua"
+            binding_path.write_text(match.group(1), encoding="utf-8")
+            syntax_targets.append((str(binding_key), binding_path))
+
+        return PreparedCandidate(
+            entry_argument=candidate_path.name,
+            syntax_targets=syntax_targets,
+        )
+
+    def _run_preflight(self, prepared: PreparedCandidate, workdir: Path) -> CommandOutcome:
+        outputs: list[str] = []
+        checker = shutil.which(self._config.luacheck_binary)
+        fallback = shutil.which(self._config.luac_binary)
+
+        if checker is None and fallback is None:
+            return CommandOutcome(
+                returncode=0,
+                stdout="",
+                stderr="preflight skipped: neither luacheck nor luac is available",
+            )
+
+        combined_returncode = 0
+        for label, target_path in prepared.syntax_targets:
+            if checker is not None:
+                command = [checker, "--codes", "--no-color", str(target_path.name)]
+                cwd = target_path.parent
+            else:
+                command = [fallback, "-p", str(target_path.name)]
+                cwd = target_path.parent
+
+            outcome = subprocess.run(
+                command,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            combined_returncode = max(combined_returncode, outcome.returncode)
+            stdout = outcome.stdout.strip()
+            stderr = outcome.stderr.strip()
+            if stdout:
+                outputs.append(f"[preflight:{label}:stdout]\n{stdout}")
+            if stderr:
+                outputs.append(f"[preflight:{label}:stderr]\n{stderr}")
+            if outcome.returncode != 0 and not stderr and not stdout:
+                outputs.append(f"[preflight:{label}:stderr]\nsyntax check failed with exit code {outcome.returncode}")
+
+        return CommandOutcome(
+            returncode=combined_returncode,
+            stdout="",
+            stderr="\n".join(outputs).strip(),
+        )
+
+    def _run_command(
+        self,
+        command: list[str],
+        *,
+        cwd: Path,
+        timeout_seconds: int,
+        memory_limit_mb: int,
+    ) -> CommandOutcome:
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout_seconds,
+                preexec_fn=self._build_limits(memory_limit_mb, timeout_seconds),
+            )
+            return CommandOutcome(
+                returncode=completed.returncode,
+                stdout=completed.stdout,
+                stderr=completed.stderr,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return CommandOutcome(
+                returncode=None,
+                stdout=exc.stdout or "",
+                stderr=exc.stderr or "",
+                timed_out=True,
+            )
+
+    def _build_execution_result(
+        self,
+        *,
+        execution_id: UUID,
+        code_candidate: CodeCandidate,
+        test_suite: GeneratedTestSuite,
+        case_ids: list[str],
+        stdout: str,
+        stderr: str,
+        outcome: CommandOutcome,
+        duration_ms: int,
+        timeout_seconds: int,
+    ) -> ExecutionResult:
+        if outcome.timed_out:
+            message = f"Execution timed out after {timeout_seconds}s"
+            runtime_errors = [
+                RuntimeErrorEntry(
+                    case_id=case_id,
+                    message=message,
+                    stderr_excerpt=stderr[:500] or message,
+                )
+                for case_id in (case_ids or ["suite_bootstrap"])
+            ]
+            return ExecutionResult(
+                execution_id=execution_id,
+                code_candidate_id=code_candidate.code_candidate_id,
+                test_suite_id=test_suite.test_suite_id,
+                status=ExecutionStatus.FAILED,
+                tests_total=len(case_ids) or 1,
+                tests_passed=0,
+                tests_failed=len(case_ids) or 1,
+                runtime_errors=runtime_errors,
+                failures=[],
+                stdout=stdout,
+                stderr=self._merge_output(stderr, message),
+                duration_ms=duration_ms,
+            )
+
+        summary = self._parse_summary(stdout)
+        pass_ids = self._parse_pass_case_ids(stdout + "\n" + stderr)
+        failure_lines = self._parse_failure_lines(stdout + "\n" + stderr)
+
+        parsed_failure_case_ids = [case_id for case_id, _ in failure_lines]
+        inferred_case_ids = case_ids or self._dedupe(pass_ids + parsed_failure_case_ids)
+        tests_total = summary[2] if summary is not None else max(len(inferred_case_ids), len(pass_ids) + len(parsed_failure_case_ids), 1)
+        tests_passed = summary[0] if summary is not None else len(pass_ids)
+        tests_failed = summary[1] if summary is not None else max(tests_total - tests_passed, 0)
+
+        runtime_errors: list[RuntimeErrorEntry] = []
+        failures: list[FailureEntry] = []
+        seen_failed_case_ids: list[str] = []
+        for case_id, message in failure_lines:
+            seen_failed_case_ids.append(case_id)
+            if self._is_runtime_error(message):
+                runtime_errors.append(
+                    RuntimeErrorEntry(
+                        case_id=case_id,
+                        message=message,
+                        stderr_excerpt=message[:500],
+                    )
+                )
+            else:
+                failures.append(
+                    FailureEntry(
+                        case_id=case_id,
+                        kind=FailureKind.ASSERTION_FAILURE,
+                        actual=message,
+                    )
+                )
+
+        missing_failures = max(tests_failed - len(seen_failed_case_ids), 0)
+        if missing_failures > 0:
+            remaining_case_ids = [case_id for case_id in inferred_case_ids if case_id not in pass_ids and case_id not in seen_failed_case_ids]
+            if not remaining_case_ids:
+                remaining_case_ids = ["suite_bootstrap"]
+            for case_id in remaining_case_ids[:missing_failures]:
+                runtime_errors.append(
+                    RuntimeErrorEntry(
+                        case_id=case_id,
+                        message="Test failed without explicit failure line",
+                        stderr_excerpt=stderr[:500] or None,
+                    )
+                )
+
+        status = ExecutionStatus.PASSED if tests_failed == 0 and outcome.returncode == 0 else ExecutionStatus.FAILED
+        if status == ExecutionStatus.FAILED and not runtime_errors and not failures:
+            runtime_errors.append(
+                RuntimeErrorEntry(
+                    case_id=(inferred_case_ids[0] if inferred_case_ids else "suite_bootstrap"),
+                    message="Execution failed without explicit diagnostics",
+                    stderr_excerpt=stderr[:500] or None,
+                )
+            )
+            tests_total = max(tests_total, 1)
+            tests_passed = 0
+            tests_failed = tests_total
+
+        return ExecutionResult(
+            execution_id=execution_id,
+            code_candidate_id=code_candidate.code_candidate_id,
+            test_suite_id=test_suite.test_suite_id,
+            status=status,
+            tests_total=tests_total,
+            tests_passed=tests_passed,
+            tests_failed=tests_failed,
+            runtime_errors=runtime_errors,
+            failures=failures,
+            stdout=stdout,
+            stderr=stderr,
+            duration_ms=duration_ms,
+        )
+
+    def _build_preparation_failure(
+        self,
+        *,
+        execution_id: UUID,
+        code_candidate: CodeCandidate,
+        test_suite: GeneratedTestSuite,
+        case_ids: list[str],
+        message: str,
+        duration_ms: int,
+    ) -> ExecutionResult:
+        failed_case_ids = case_ids or ["suite_bootstrap"]
+        return ExecutionResult(
+            execution_id=execution_id,
+            code_candidate_id=code_candidate.code_candidate_id,
+            test_suite_id=test_suite.test_suite_id,
+            status=ExecutionStatus.FAILED,
+            tests_total=len(failed_case_ids),
+            tests_passed=0,
+            tests_failed=len(failed_case_ids),
+            runtime_errors=[
+                RuntimeErrorEntry(
+                    case_id=case_id,
+                    message=message,
+                    stderr_excerpt=message[:500],
+                )
+                for case_id in failed_case_ids
+            ],
+            failures=[],
+            stdout="",
+            stderr=message,
+            duration_ms=duration_ms,
+        )
+
+    def _persist_result(self, job_id: UUID | None, result: ExecutionResult) -> None:
+        if self._artifact_store is None or job_id is None:
+            return
+        self._artifact_store.save_execution_run(job_id, result)
+        self._artifact_store.append_event(
+            job_id,
+            stage=WorkflowStage.EXECUTION,
+            status=AgentEventStatus.COMPLETED if result.status == ExecutionStatus.PASSED else AgentEventStatus.FAILED,
+            summary=(
+                "Executor выполнил suite без ошибок"
+                if result.status == ExecutionStatus.PASSED
+                else "Executor завершил suite с ошибками"
+            ),
+            payload={
+                "execution_id": str(result.execution_id),
+                "status": result.status.value,
+                "tests_passed": result.tests_passed,
+                "tests_failed": result.tests_failed,
+            },
+            created_at=datetime.now(timezone.utc),
+        )
+        self._artifact_store.update_job(
+            job_id,
+            status=AgentEventStatus.COMPLETED if result.status == ExecutionStatus.PASSED else AgentEventStatus.FAILED,
+            current_stage=WorkflowStage.EXECUTION,
+            updated_at=datetime.now(timezone.utc),
+        )
+
+    def _mode_from_candidate(self, code_candidate: CodeCandidate) -> ExecutionMode:
+        if code_candidate.mode == TaskMode.PLAIN_LUA:
+            return ExecutionMode.PLAIN_LUA
+        return ExecutionMode.LOWCODE_BINDING
+
+    def _extract_case_ids(self, test_suite: GeneratedTestSuite) -> list[str]:
+        case_ids: list[str] = []
+        for generated_file in test_suite.files:
+            for case_id in CASE_ID_RE.findall(generated_file.content):
+                case_ids.append(case_id)
+        return self._dedupe(case_ids)
+
+    def _parse_summary(self, output: str) -> tuple[int, int, int] | None:
+        matches = SUMMARY_RE.findall(output)
+        if not matches:
+            return None
+        passed, failed, total = matches[-1]
+        return int(passed), int(failed), int(total)
+
+    def _parse_pass_case_ids(self, output: str) -> list[str]:
+        return self._dedupe([match.group(1) for line in output.splitlines() if (match := PASS_RE.match(line.strip()))])
+
+    def _parse_failure_lines(self, output: str) -> list[tuple[str, str]]:
+        failures: list[tuple[str, str]] = []
+        for raw_line in output.splitlines():
+            line = raw_line.strip()
+            match = FAIL_RE.match(line)
+            if match is None:
+                continue
+            case_id = match.group(1)
+            tail = match.group(2)
+            message = tail.split(": ", 1)[1] if ": " in tail else tail
+            failures.append((case_id, message.strip() or "test failed"))
+        return failures
+
+    def _is_runtime_error(self, message: str) -> bool:
+        lowered = message.casefold()
+        return any(
+            token in lowered
+            for token in (
+                "attempt to ",
+                "syntax error",
+                "unexpected symbol",
+                "stack traceback",
+                "timeout",
+                "timed out",
+                "missing code",
+                "code block",
+                "expected object",
+                "unterminated",
+                "invalid",
+                "nil value",
+                "failed to load candidate",
+                "not found",
+                "[string",
+            )
+        )
+
+    def _merge_output(self, left: str, right: str) -> str:
+        parts = [item.strip() for item in (left, right) if item and item.strip()]
+        return "\n".join(parts)
+
+    def _build_limits(self, memory_limit_mb: int, timeout_seconds: int):
+        def apply_limits() -> None:
+            import resource
+
+            memory_bytes = memory_limit_mb * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_AS, (memory_bytes, memory_bytes))
+            resource.setrlimit(resource.RLIMIT_CPU, (timeout_seconds, timeout_seconds + 1))
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+        return apply_limits
+
+    def _dedupe(self, values: list[str]) -> list[str]:
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            if item in seen:
+                continue
+            seen.add(item)
+            result.append(item)
+        return result
+
+    def _slugify(self, value: str) -> str:
+        slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("_.")
+        return slug or "binding"
+
+
+def _positive_int_from_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _bool_from_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().casefold() in {"1", "true", "yes", "on"}
+
+
+__all__ = [
+    "ExecuteRequest",
+    "ExecutionMode",
+    "ExecutorConfig",
+    "ExecutorService",
+]
