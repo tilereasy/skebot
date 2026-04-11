@@ -194,6 +194,39 @@ class CoderTest(unittest.TestCase):
         self.assertEqual(len(history.events), 1)
         self.assertEqual(history.events[0].stage, WorkflowStage.REPAIR_GENERATION)
 
+    def test_generate_from_repair_brief_keeps_statement_block_without_invalid_return_prefix(self) -> None:
+        original_code = CODE_CANDIDATE_EXAMPLE["code"]
+        brief = make_repair_brief(contract_id=str(uuid4()))
+        adapter = RecordingLLMAdapter(
+            CodeCandidateDraft(
+                code="\n".join(
+                    [
+                        "local source = wf.vars.emails",
+                        "if type(source) ~= 'table' or #source == 0 then return nil end",
+                        "return source[#source]",
+                    ]
+                )
+            )
+        )
+        coder = Coder(adapter)
+        edit_context = CodeEditContext(
+            original_code=original_code,
+            allowed_change_areas=["lua body for key lastEmail"],
+        )
+
+        candidate = coder.generate_from_repair_brief(
+            brief,
+            retrieval_hints=[],
+            edit_context=edit_context,
+        )
+        code_payload = json.loads(candidate.code)
+
+        self.assertEqual(
+            code_payload["lastEmail"],
+            "lua{local source = wf.vars.emails\nif type(source) ~= 'table' or #source == 0 then return nil end\nreturn source[#source]}lua",
+        )
+        self.assertNotIn("lua{return local", code_payload["lastEmail"])
+
     def test_fallback_generate_from_repair_brief_repairs_existing_code_shape(self) -> None:
         original_code = CODE_CANDIDATE_EXAMPLE["code"]
         brief = make_repair_brief()
@@ -213,6 +246,7 @@ class CoderTest(unittest.TestCase):
         self.assertEqual(candidate.created_from, CodeCandidateSource.REPAIR_BRIEF)
         self.assertEqual(list(code_payload.keys()), ["lastEmail"])
         self.assertIn("lua{", code_payload["lastEmail"])
+        self.assertNotIn("lua{return local", code_payload["lastEmail"])
 
 
 if __name__ == "__main__":

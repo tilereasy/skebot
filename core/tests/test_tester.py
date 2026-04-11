@@ -66,6 +66,7 @@ class TesterTest(unittest.TestCase):
         self.assertIn("deep_equal", files_by_path["tests/helpers/runtime_mock.lua"].content)
         self.assertIn("normalize_nil_empty", files_by_path["tests/helpers/runtime_mock.lua"].content)
         self.assertIn('"TP-001"', files_by_path["tests/cases.lua"].content)
+        self.assertIn("__skebot_nil__", files_by_path["tests/cases.lua"].content)
 
     def test_materialize_test_suite_and_run_with_single_lua_command(self) -> None:
         contract = make_contract()

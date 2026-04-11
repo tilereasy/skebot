@@ -53,9 +53,10 @@ class ExecutorConfig(BaseModel):
     workdir_root: str = "/app/data/executor-workdir"
     default_timeout_seconds: PositiveInt = 5
     default_memory_limit_mb: PositiveInt = 256
-    lua_binary: str = "lua"
-    luac_binary: str = "luac"
+    lua_binary: str = "lua5.5"
+    luac_binary: str = "luac5.5"
     luacheck_binary: str = "luacheck"
+    expected_lua_version_prefix: str = "Lua 5.5"
     keep_workdirs: bool = False
 
     @classmethod
@@ -73,6 +74,10 @@ class ExecutorConfig(BaseModel):
             lua_binary=os.getenv("EXECUTOR_LUA_BINARY", cls.model_fields["lua_binary"].default),
             luac_binary=os.getenv("EXECUTOR_LUAC_BINARY", cls.model_fields["luac_binary"].default),
             luacheck_binary=os.getenv("EXECUTOR_LUACHECK_BINARY", cls.model_fields["luacheck_binary"].default),
+            expected_lua_version_prefix=os.getenv(
+                "EXECUTOR_EXPECTED_LUA_VERSION",
+                cls.model_fields["expected_lua_version_prefix"].default,
+            ),
             keep_workdirs=_bool_from_env("EXECUTOR_KEEP_WORKDIRS", cls.model_fields["keep_workdirs"].default),
         )
 
@@ -117,8 +122,10 @@ class ExecutorService:
     ) -> None:
         self._artifact_store = artifact_store
         self._config = config or ExecutorConfig.from_env()
+        self._runtime_validated = False
 
     def execute(self, request: ExecuteRequest) -> ExecutionResult:
+        self.validate_runtime()
         execution_id = uuid4()
         started_at = time.perf_counter()
         workdir = self._create_workdir(request.job_id, execution_id)
@@ -185,6 +192,28 @@ class ExecutorService:
             result.tests_failed,
         )
         return result
+
+    def validate_runtime(self) -> None:
+        if self._runtime_validated:
+            return
+
+        lua_binary = self._resolve_required_binary(self._config.lua_binary)
+        luac_binary = self._resolve_required_binary(self._config.luac_binary)
+        expected_prefix = self._config.expected_lua_version_prefix
+
+        lua_version = self._read_version_output(lua_binary)
+        luac_version = self._read_version_output(luac_binary)
+        if expected_prefix not in lua_version:
+            raise ExecutionPreparationError(
+                "executor runtime mismatch: "
+                f"{Path(lua_binary).name} reported {lua_version!r}, expected prefix {expected_prefix!r}"
+            )
+        if expected_prefix not in luac_version:
+            raise ExecutionPreparationError(
+                "executor runtime mismatch: "
+                f"{Path(luac_binary).name} reported {luac_version!r}, expected prefix {expected_prefix!r}"
+            )
+        self._runtime_validated = True
 
     def _create_workdir(self, job_id: UUID | None, execution_id: UUID) -> Path:
         root = Path(self._config.workdir_root)
@@ -263,41 +292,49 @@ class ExecutorService:
 
     def _run_preflight(self, prepared: PreparedCandidate, workdir: Path) -> CommandOutcome:
         outputs: list[str] = []
-        checker = shutil.which(self._config.luacheck_binary)
-        fallback = shutil.which(self._config.luac_binary)
-
-        if checker is None and fallback is None:
-            return CommandOutcome(
-                returncode=0,
-                stdout="",
-                stderr="preflight skipped: neither luacheck nor luac is available",
-            )
+        checker = self._resolve_optional_binary(self._config.luacheck_binary)
+        compiler = self._resolve_required_binary(self._config.luac_binary)
 
         combined_returncode = 0
         for label, target_path in prepared.syntax_targets:
-            if checker is not None:
-                command = [checker, "--codes", "--no-color", str(target_path.name)]
-                cwd = target_path.parent
-            else:
-                command = [fallback, "-p", str(target_path.name)]
-                cwd = target_path.parent
-
-            outcome = subprocess.run(
-                command,
-                cwd=cwd,
+            compiler_outcome = subprocess.run(
+                [compiler, "-p", str(target_path.name)],
+                cwd=target_path.parent,
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            combined_returncode = max(combined_returncode, outcome.returncode)
-            stdout = outcome.stdout.strip()
-            stderr = outcome.stderr.strip()
-            if stdout:
-                outputs.append(f"[preflight:{label}:stdout]\n{stdout}")
-            if stderr:
-                outputs.append(f"[preflight:{label}:stderr]\n{stderr}")
-            if outcome.returncode != 0 and not stderr and not stdout:
-                outputs.append(f"[preflight:{label}:stderr]\nsyntax check failed with exit code {outcome.returncode}")
+            combined_returncode = max(combined_returncode, compiler_outcome.returncode)
+            compiler_stdout = compiler_outcome.stdout.strip()
+            compiler_stderr = compiler_outcome.stderr.strip()
+            if compiler_stdout:
+                outputs.append(f"[preflight:{label}:luac:stdout]\n{compiler_stdout}")
+            if compiler_stderr:
+                outputs.append(f"[preflight:{label}:luac:stderr]\n{compiler_stderr}")
+            if compiler_outcome.returncode != 0 and not compiler_stdout and not compiler_stderr:
+                outputs.append(
+                    f"[preflight:{label}:luac:stderr]\nsyntax check failed with exit code {compiler_outcome.returncode}"
+                )
+
+            if checker is not None:
+                checker_outcome = subprocess.run(
+                    [checker, "--codes", "--no-color", str(target_path.name)],
+                    cwd=target_path.parent,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                combined_returncode = max(combined_returncode, checker_outcome.returncode)
+                checker_stdout = checker_outcome.stdout.strip()
+                checker_stderr = checker_outcome.stderr.strip()
+                if checker_stdout:
+                    outputs.append(f"[preflight:{label}:luacheck:stdout]\n{checker_stdout}")
+                if checker_stderr:
+                    outputs.append(f"[preflight:{label}:luacheck:stderr]\n{checker_stderr}")
+                if checker_outcome.returncode != 0 and not checker_stdout and not checker_stderr:
+                    outputs.append(
+                        f"[preflight:{label}:luacheck:stderr]\nsyntax check failed with exit code {checker_outcome.returncode}"
+                    )
 
         return CommandOutcome(
             returncode=combined_returncode,
@@ -499,6 +536,8 @@ class ExecutorService:
                 "status": result.status.value,
                 "tests_passed": result.tests_passed,
                 "tests_failed": result.tests_failed,
+                "failure_signature": self._failure_signature(result) if result.status == ExecutionStatus.FAILED else None,
+                "source": "executor",
             },
             created_at=datetime.now(timezone.utc),
         )
@@ -595,6 +634,64 @@ class ExecutorService:
     def _slugify(self, value: str) -> str:
         slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("_.")
         return slug or "binding"
+
+    def _resolve_optional_binary(self, binary: str) -> str | None:
+        if os.path.sep in binary:
+            path = Path(binary)
+            if path.exists() and os.access(path, os.X_OK):
+                return str(path)
+            return None
+        return shutil.which(binary)
+
+    def _resolve_required_binary(self, binary: str) -> str:
+        resolved = self._resolve_optional_binary(binary)
+        if resolved is None:
+            raise ExecutionPreparationError(f"executor runtime mismatch: required binary {binary!r} is not available")
+        return resolved
+
+    def _read_version_output(self, binary: str) -> str:
+        try:
+            outcome = subprocess.run(
+                [binary, "-v"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            raise ExecutionPreparationError(
+                f"executor runtime mismatch: failed to invoke {binary!r}: {exc}"
+            ) from exc
+
+        version_output = self._merge_output(outcome.stdout, outcome.stderr)
+        normalized = " ".join(version_output.split()).strip()
+        if outcome.returncode != 0 or not normalized:
+            raise ExecutionPreparationError(
+                f"executor runtime mismatch: {Path(binary).name} -v failed with exit code {outcome.returncode}"
+            )
+        return normalized
+
+    def _failure_signature(self, result: ExecutionResult) -> str:
+        fragments: list[str] = []
+        for item in result.runtime_errors:
+            if item.stderr_excerpt:
+                fragments.append(item.stderr_excerpt)
+            if item.message:
+                fragments.append(item.message)
+        for item in result.failures:
+            if item.actual:
+                fragments.append(item.actual)
+            if item.expected:
+                fragments.append(item.expected)
+        if result.stderr:
+            fragments.append(result.stderr)
+        if result.stdout:
+            fragments.append(result.stdout)
+
+        for fragment in fragments:
+            normalized = " ".join(fragment.split()).strip()
+            if normalized:
+                return normalized[:240]
+        return "execution_failed_without_diagnostics"
 
 
 def _positive_int_from_env(name: str, default: int) -> int:

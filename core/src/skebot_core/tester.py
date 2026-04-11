@@ -28,6 +28,7 @@ CANDIDATE_LOADER_PATH = "tests/helpers/candidate_loader.lua"
 CASES_PATH = "tests/cases.lua"
 INTERFACE_SUMMARY_PATH = "tests/interface_summary.lua"
 ENTRYPOINT_PATH = "run_tests.lua"
+NIL_SENTINEL_KEY = "__skebot_nil__"
 
 
 class TesterConfig(BaseModel):
@@ -189,6 +190,9 @@ function M.new_utils()
 end
 
 function M.normalize_nil_empty(value)
+  if M.is_nil_sentinel(value) then
+    return value
+  end
   if value == "" then
     return nil
   end
@@ -205,9 +209,20 @@ function M.normalize_nil_empty(value)
   return normalized
 end
 
+function M.is_nil_sentinel(value)
+  return type(value) == "table" and value.__skebot_nil__ == true
+end
+
 function M.deep_equal(left, right)
   left = M.normalize_nil_empty(left)
   right = M.normalize_nil_empty(right)
+
+  if M.is_nil_sentinel(left) then
+    return right == nil or M.is_nil_sentinel(right)
+  end
+  if M.is_nil_sentinel(right) then
+    return left == nil or M.is_nil_sentinel(left)
+  end
 
   if type(left) ~= type(right) then
     return false
@@ -567,7 +582,7 @@ return M
 
     def _to_lua_literal(self, value: Any) -> str:
         if value is None:
-            return "nil"
+            return f'{{ ["{NIL_SENTINEL_KEY}"] = true }}'
         if value is True:
             return "true"
         if value is False:

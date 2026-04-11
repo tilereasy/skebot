@@ -51,7 +51,7 @@ class OllamaAdapterConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    base_url: str = "http://host.docker.internal:11434"
+    base_url: str = "http://localhost:11434"
     model: str = "qwen2.5-coder:3b"
     num_ctx: PositiveInt = 4096
     num_predict: PositiveInt = 256

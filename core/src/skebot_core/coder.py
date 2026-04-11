@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 PATH_RE = re.compile(r"wf(?:\.[A-Za-z_][A-Za-z0-9_]*)+")
 TOKEN_RE = re.compile(r"[A-Za-zА-Яа-я0-9]+")
 CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+STATEMENT_START_RE = re.compile(r"^(local\b|if\b|for\b|while\b|repeat\b|function\b|do\b)")
+ASSIGNMENT_START_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_\\.]*\s*=")
 
 
 class CoderConfig(BaseModel):
@@ -281,10 +283,36 @@ class Coder:
         if stripped.startswith("lua{") and stripped.endswith("}lua"):
             return stripped
         inner = stripped
-        if lua_shape == "return_expression":
+        effective_shape = "statement_block" if self._looks_like_statement_block(inner) else lua_shape
+        if effective_shape == "return_expression":
             if not inner.startswith("return "):
                 inner = "return " + inner
         return f"lua{{{inner}}}lua"
+
+    def _looks_like_statement_block(self, code: str) -> bool:
+        stripped = code.strip()
+        if not stripped or stripped.startswith("return "):
+            return False
+
+        lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+        if not lines:
+            return False
+
+        first_line = lines[0]
+        if STATEMENT_START_RE.match(first_line):
+            return True
+        if ASSIGNMENT_START_RE.match(first_line):
+            return True
+
+        if len(lines) > 1:
+            if any(line.startswith("return ") for line in lines[1:]):
+                return True
+            if any(STATEMENT_START_RE.match(line) for line in lines[1:]):
+                return True
+            if any(ASSIGNMENT_START_RE.match(line) for line in lines[1:]):
+                return True
+
+        return False
 
     def _heuristic_code_from_contract(
         self,

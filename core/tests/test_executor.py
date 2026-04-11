@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import copy
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from executor.runtime import ExecuteRequest, ExecutionMode, ExecutorConfig, ExecutorService
+from executor.runtime import (
+    ExecuteRequest,
+    ExecutionMode,
+    ExecutionPreparationError,
+    ExecutorConfig,
+    ExecutorService,
+)
 from skebot_core.artifact_store import ArtifactStoreConfig, SQLiteArtifactStore
 from skebot_core.schemas import (
     AgentEventStatus,
@@ -59,10 +66,15 @@ class ExecutorServiceTest(unittest.TestCase):
         self._tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(self._tempdir.cleanup)
         self.workdir_root = Path(self._tempdir.name) / "executor-workdir"
+        self._invocation_log = Path(self._tempdir.name) / "executor-binaries.log"
+        self.lua_binary, self.luac_binary = self._make_fake_lua55_binaries()
         self.config = ExecutorConfig(
             workdir_root=str(self.workdir_root),
             default_timeout_seconds=2,
             default_memory_limit_mb=128,
+            lua_binary=str(self.lua_binary),
+            luac_binary=str(self.luac_binary),
+            expected_lua_version_prefix="Lua 5.5",
         )
 
     def test_executes_lowcode_binding_suite_and_returns_execution_result(self) -> None:
@@ -88,6 +100,9 @@ class ExecutorServiceTest(unittest.TestCase):
         self.assertEqual(result.runtime_errors, [])
         self.assertEqual(result.failures, [])
         self.assertIn("SUMMARY passed=2 failed=0 total=2", result.stdout)
+        log = self._invocation_log.read_text(encoding="utf-8")
+        self.assertIn("lua5.5", log)
+        self.assertIn("luac5.5", log)
 
     def test_lowcode_binding_reports_runtime_errors_for_invalid_lua(self) -> None:
         contract = make_contract()
@@ -250,6 +265,58 @@ class ExecutorServiceTest(unittest.TestCase):
         self.assertEqual(history.events[0].stage, WorkflowStage.EXECUTION)
         self.assertEqual(stored_job.current_stage, WorkflowStage.EXECUTION)
         self.assertEqual(stored_job.status, AgentEventStatus.COMPLETED)
+        self.assertEqual(history.events[0].payload_json["source"], "executor")
+
+    def test_validate_runtime_fails_when_binary_reports_wrong_version(self) -> None:
+        wrong_lua, wrong_luac = self._make_fake_lua55_binaries(version="Lua 5.1.5")
+        service = ExecutorService(
+            config=self.config.model_copy(
+                update={
+                    "lua_binary": str(wrong_lua),
+                    "luac_binary": str(wrong_luac),
+                }
+            )
+        )
+
+        with self.assertRaisesRegex(ExecutionPreparationError, "executor runtime mismatch"):
+            service.validate_runtime()
+
+    def _make_fake_lua55_binaries(self, *, version: str = "Lua 5.5.0") -> tuple[Path, Path]:
+        real_lua = shutil.which("lua")
+        real_luac = shutil.which("luac") or shutil.which("luac5.4") or shutil.which("luac5.1")
+        if real_lua is None or real_luac is None:
+            self.skipTest("local lua/luac binaries are required for executor tests")
+
+        suffix = version.replace(" ", "-").replace(".", "_")
+        lua_wrapper = Path(self._tempdir.name) / f"lua-wrapper-{suffix}"
+        luac_wrapper = Path(self._tempdir.name) / f"luac-wrapper-{suffix}"
+        self._write_binary_wrapper(lua_wrapper, binary_name="lua5.5", real_binary=real_lua, version=version)
+        self._write_binary_wrapper(luac_wrapper, binary_name="luac5.5", real_binary=real_luac, version=version)
+        return lua_wrapper, luac_wrapper
+
+    def _write_binary_wrapper(self, path: Path, *, binary_name: str, real_binary: str, version: str) -> None:
+        path.write_text(
+            "\n".join(
+                [
+                    "#!/usr/bin/env python3",
+                    "import os",
+                    "import sys",
+                    f"LOG_PATH = {str(self._invocation_log)!r}",
+                    f"REAL_BINARY = {real_binary!r}",
+                    f"BINARY_NAME = {binary_name!r}",
+                    f"VERSION = {version!r}",
+                    "if len(sys.argv) > 1 and sys.argv[1] == '-v':",
+                    "    sys.stderr.write(VERSION + '\\n')",
+                    "    raise SystemExit(0)",
+                    "with open(LOG_PATH, 'a', encoding='utf-8') as handle:",
+                    "    handle.write(BINARY_NAME + ' ' + ' '.join(sys.argv[1:]) + '\\n')",
+                    "os.execv(REAL_BINARY, [REAL_BINARY, *sys.argv[1:]])",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
 
 
 if __name__ == "__main__":

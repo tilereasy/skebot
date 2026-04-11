@@ -8,6 +8,7 @@ app.state.artifact_store = SQLiteArtifactStore.from_env()
 app.state.executor_service = ExecutorService(
     artifact_store=app.state.artifact_store,
 )
+app.state.executor_service.validate_runtime()
 
 
 @app.post("/execute")

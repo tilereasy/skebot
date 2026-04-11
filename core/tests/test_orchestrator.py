@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,13 +58,16 @@ class FailingLLMAdapter:
 
 
 class LocalExecutorClient:
-    def __init__(self, store: SQLiteArtifactStore, workdir_root: str) -> None:
+    def __init__(self, store: SQLiteArtifactStore, workdir_root: str, *, lua_binary: str, luac_binary: str) -> None:
         self._service = ExecutorService(
             artifact_store=store,
             config=ExecutorConfig(
                 workdir_root=workdir_root,
                 default_timeout_seconds=5,
                 default_memory_limit_mb=256,
+                lua_binary=lua_binary,
+                luac_binary=luac_binary,
+                expected_lua_version_prefix="Lua 5.5",
             ),
         )
 
@@ -235,6 +239,62 @@ class FakeExecutorClient:
         return result
 
 
+class FakeRuntimeMismatchExecutorClient:
+    def __init__(self, store: SQLiteArtifactStore) -> None:
+        self._store = store
+
+    def execute(self, request_payload: ExecuteRequest) -> ExecutionResult:
+        excerpt = (
+            "lua: tests/helpers/runtime_mock.lua:164: bad argument #1 to 'load' "
+            "(function expected, got string)\nstack traceback:"
+        )
+        result = ExecutionResult(
+            execution_id=uuid4(),
+            code_candidate_id=request_payload.code_candidate.code_candidate_id,
+            test_suite_id=request_payload.test_suite.test_suite_id,
+            status=ExecutionStatus.FAILED,
+            tests_total=2,
+            tests_passed=0,
+            tests_failed=2,
+            runtime_errors=[
+                RuntimeErrorEntry(
+                    case_id="TP-001",
+                    message="Test failed without explicit failure line",
+                    stderr_excerpt=excerpt,
+                ),
+                RuntimeErrorEntry(
+                    case_id="TP-002",
+                    message="Test failed without explicit failure line",
+                    stderr_excerpt=excerpt,
+                ),
+            ],
+            failures=[],
+            stdout="",
+            stderr=excerpt,
+            duration_ms=11,
+        )
+        if request_payload.job_id is not None:
+            self._store.save_execution_run(request_payload.job_id, result)
+            self._store.append_event(
+                request_payload.job_id,
+                stage=WorkflowStage.EXECUTION,
+                status=AgentEventStatus.FAILED,
+                summary="Fake executor completed call",
+                payload={
+                    "execution_id": str(result.execution_id),
+                    "status": result.status.value,
+                    "source": "executor",
+                    "failure_signature": excerpt,
+                },
+            )
+            self._store.update_job(
+                request_payload.job_id,
+                status=AgentEventStatus.FAILED,
+                current_stage=WorkflowStage.EXECUTION,
+            )
+        return result
+
+
 class SimpleTestPlanner:
     def __init__(self, store: SQLiteArtifactStore) -> None:
         self._store = store
@@ -282,6 +342,12 @@ def make_task(**overrides) -> TaskEnvelope:
     return TaskEnvelope.model_validate(payload)
 
 
+def make_contract(**overrides) -> Contract:
+    payload = copy.deepcopy(CONTRACT_EXAMPLE)
+    payload.update(overrides)
+    return Contract.model_validate(payload)
+
+
 def make_time_clarification_task() -> TaskEnvelope:
     payload = copy.deepcopy(TASK_ENVELOPE_EXAMPLE)
     payload["task_id"] = str(uuid4())
@@ -299,6 +365,8 @@ class PipelineOrchestratorTest(unittest.TestCase):
             ArtifactStoreConfig(database_path=str(Path(self._tempdir.name) / "artifact-store.sqlite3"))
         )
         self.workdir_root = str(Path(self._tempdir.name) / "executor-workdir")
+        self._invocation_log = Path(self._tempdir.name) / "executor-binaries.log"
+        self.lua_binary, self.luac_binary = self._make_fake_lua55_binaries()
 
     def test_runs_full_pipeline_to_completion_with_real_roles(self) -> None:
         adapter = FailingLLMAdapter()
@@ -310,7 +378,12 @@ class PipelineOrchestratorTest(unittest.TestCase):
             test_plan_reviewer=ApprovingTestPlanReviewer(self.store),
             coder=RobustCoder(self.store),
             tester=Tester(artifact_store=self.store),
-            executor_client=LocalExecutorClient(self.store, self.workdir_root),
+            executor_client=LocalExecutorClient(
+                self.store,
+                self.workdir_root,
+                lua_binary=str(self.lua_binary),
+                luac_binary=str(self.luac_binary),
+            ),
         )
         task = make_task()
 
@@ -342,7 +415,12 @@ class PipelineOrchestratorTest(unittest.TestCase):
             test_plan_reviewer=TestPlanReviewer(adapter, artifact_store=self.store),
             coder=Coder(adapter, artifact_store=self.store),
             tester=Tester(artifact_store=self.store),
-            executor_client=LocalExecutorClient(self.store, self.workdir_root),
+            executor_client=LocalExecutorClient(
+                self.store,
+                self.workdir_root,
+                lua_binary=str(self.lua_binary),
+                luac_binary=str(self.luac_binary),
+            ),
         )
         task = make_time_clarification_task()
 
@@ -367,7 +445,12 @@ class PipelineOrchestratorTest(unittest.TestCase):
             test_plan_reviewer=ApprovingTestPlanReviewer(self.store),
             coder=RobustCoder(self.store),
             tester=Tester(artifact_store=self.store),
-            executor_client=LocalExecutorClient(self.store, self.workdir_root),
+            executor_client=LocalExecutorClient(
+                self.store,
+                self.workdir_root,
+                lua_binary=str(self.lua_binary),
+                luac_binary=str(self.luac_binary),
+            ),
         )
         task = make_task()
 
@@ -407,6 +490,168 @@ class PipelineOrchestratorTest(unittest.TestCase):
             [artifact.payload_json["created_from"] for artifact in code_candidates],
             [CodeCandidateSource.CONTRACT.value, CodeCandidateSource.REPAIR_BRIEF.value],
         )
+
+    def test_runtime_mock_load_failure_aborts_as_executor_runtime_mismatch(self) -> None:
+        adapter = FailingLLMAdapter()
+        orchestrator = PipelineOrchestrator(
+            artifact_store=self.store,
+            contract_builder=ContractBuilder(adapter, artifact_store=self.store),
+            contract_reviewer=ContractReviewer(adapter, artifact_store=self.store),
+            test_planner=TestPlanner(adapter, artifact_store=self.store),
+            test_plan_reviewer=TestPlanReviewer(adapter, artifact_store=self.store),
+            coder=RobustCoder(self.store),
+            tester=Tester(artifact_store=self.store),
+            executor_client=FakeRuntimeMismatchExecutorClient(self.store),
+        )
+        task = make_task()
+
+        result = orchestrator.start_job(task)
+        history = self.store.get_job_history(result.job_id)
+        code_candidates = self.store.list_job_artifacts(result.job_id, artifact_type="code_candidate")
+        repair_briefs = self.store.list_job_artifacts(result.job_id, artifact_type="repair_brief")
+
+        self.assertEqual(result.status, AgentEventStatus.ABORTED)
+        self.assertEqual(result.current_stage, WorkflowStage.REPAIR_ANALYSIS)
+        self.assertEqual(result.stop_reason, "executor_runtime_mismatch")
+        self.assertEqual(len(code_candidates), 1)
+        self.assertEqual(repair_briefs[-1].payload_json["suspected_root_cause"], RootCause.EXECUTOR.value)
+        self.assertEqual(history.events[-1].payload_json["source"], "runtime_diagnostics")
+        self.assertIn("bad argument #1 to 'load'", history.events[-1].payload_json["failure_signature"])
+
+    def test_build_repair_brief_uses_loop_guard_for_repeated_opaque_failures(self) -> None:
+        orchestrator = PipelineOrchestrator(
+            artifact_store=self.store,
+            contract_builder=ContractBuilder(FailingLLMAdapter(), artifact_store=self.store),
+            contract_reviewer=ContractReviewer(FailingLLMAdapter(), artifact_store=self.store),
+            test_planner=SimpleTestPlanner(self.store),
+            test_plan_reviewer=ApprovingTestPlanReviewer(self.store),
+            coder=FakeCoder(self.store),
+            tester=Tester(artifact_store=self.store),
+            executor_client=FakeExecutorClient(self.store),
+        )
+        task = make_task()
+        session = self.store.create_session(task.ui_settings, session_id=task.session_id, created_at=task.created_at)
+        job = self.store.create_job(
+            session.id,
+            status=AgentEventStatus.FAILED,
+            current_stage=WorkflowStage.REPAIR_ANALYSIS,
+            complexity_level=ComplexityLevel.SIMPLE,
+            iteration_count=1,
+        )
+        contract = make_contract(task_id=str(task.task_id))
+        self.store.save_artifact(job.id, "contract", contract, version=1)
+        candidate_v1 = CodeCandidate(
+            code_candidate_id=uuid4(),
+            contract_id=contract.contract_id,
+            version=1,
+            mode="lowcode_binding",
+            interface_summary=InterfaceSummary(output_binding_keys=["lastEmail"]),
+            code='{"lastEmail":"lua{return wf.vars.emails[#wf.vars.emails]}lua"}',
+            retrieval_refs=[],
+            created_from=CodeCandidateSource.CONTRACT,
+        )
+        candidate_v2 = CodeCandidate(
+            code_candidate_id=uuid4(),
+            contract_id=contract.contract_id,
+            version=2,
+            mode="lowcode_binding",
+            interface_summary=InterfaceSummary(output_binding_keys=["lastEmail"]),
+            code=candidate_v1.code,
+            retrieval_refs=[],
+            created_from=CodeCandidateSource.REPAIR_BRIEF,
+        )
+        self.store.save_artifact(job.id, "code_candidate", candidate_v1, version=1)
+        self.store.save_artifact(job.id, "code_candidate", candidate_v2, version=2)
+
+        previous_execution = ExecutionResult(
+            execution_id=uuid4(),
+            code_candidate_id=candidate_v1.code_candidate_id,
+            test_suite_id=uuid4(),
+            status=ExecutionStatus.FAILED,
+            tests_total=1,
+            tests_passed=0,
+            tests_failed=1,
+            runtime_errors=[
+                RuntimeErrorEntry(
+                    case_id="TP-001",
+                    message="Test failed without explicit failure line",
+                    stderr_excerpt="opaque harness crash signature",
+                )
+            ],
+            failures=[],
+            stdout="",
+            stderr="opaque harness crash signature",
+            duration_ms=9,
+        )
+        current_execution = ExecutionResult(
+            execution_id=uuid4(),
+            code_candidate_id=candidate_v2.code_candidate_id,
+            test_suite_id=uuid4(),
+            status=ExecutionStatus.FAILED,
+            tests_total=1,
+            tests_passed=0,
+            tests_failed=1,
+            runtime_errors=[
+                RuntimeErrorEntry(
+                    case_id="TP-001",
+                    message="Test failed without explicit failure line",
+                    stderr_excerpt="opaque harness crash signature",
+                )
+            ],
+            failures=[],
+            stdout="",
+            stderr="opaque harness crash signature",
+            duration_ms=8,
+        )
+        self.store.save_execution_run(job.id, previous_execution)
+        self.store.save_execution_run(job.id, current_execution)
+
+        repair_brief, analysis = orchestrator._build_repair_brief(
+            job_id=job.id,
+            contract=contract,
+            code_candidate=candidate_v2,
+            execution_result=current_execution,
+        )
+
+        self.assertEqual(repair_brief.suspected_root_cause, RootCause.TEST_SUITE)
+        self.assertEqual(analysis["source"], "repair_loop_guard")
+
+    def _make_fake_lua55_binaries(self, *, version: str = "Lua 5.5.0") -> tuple[Path, Path]:
+        real_lua = shutil.which("lua")
+        real_luac = shutil.which("luac") or shutil.which("luac5.4") or shutil.which("luac5.1")
+        if real_lua is None or real_luac is None:
+            self.skipTest("local lua/luac binaries are required for orchestrator tests")
+
+        suffix = version.replace(" ", "-").replace(".", "_")
+        lua_wrapper = Path(self._tempdir.name) / f"lua-wrapper-{suffix}"
+        luac_wrapper = Path(self._tempdir.name) / f"luac-wrapper-{suffix}"
+        self._write_binary_wrapper(lua_wrapper, binary_name="lua5.5", real_binary=real_lua, version=version)
+        self._write_binary_wrapper(luac_wrapper, binary_name="luac5.5", real_binary=real_luac, version=version)
+        return lua_wrapper, luac_wrapper
+
+    def _write_binary_wrapper(self, path: Path, *, binary_name: str, real_binary: str, version: str) -> None:
+        path.write_text(
+            "\n".join(
+                [
+                    "#!/usr/bin/env python3",
+                    "import os",
+                    "import sys",
+                    f"LOG_PATH = {str(self._invocation_log)!r}",
+                    f"REAL_BINARY = {real_binary!r}",
+                    f"BINARY_NAME = {binary_name!r}",
+                    f"VERSION = {version!r}",
+                    "if len(sys.argv) > 1 and sys.argv[1] == '-v':",
+                    "    sys.stderr.write(VERSION + '\\n')",
+                    "    raise SystemExit(0)",
+                    "with open(LOG_PATH, 'a', encoding='utf-8') as handle:",
+                    "    handle.write(BINARY_NAME + ' ' + ' '.join(sys.argv[1:]) + '\\n')",
+                    "os.execv(REAL_BINARY, [REAL_BINARY, *sys.argv[1:]])",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
 
 
 if __name__ == "__main__":
