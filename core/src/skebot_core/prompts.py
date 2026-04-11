@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from skebot_core.schemas import TaskEnvelope
+from skebot_core.schemas import Contract, TaskEnvelope
 
 
 JSON_PROMPT_PREFIX = (
@@ -97,12 +97,61 @@ files:
 """.strip()
 
 
+def build_contract_reviewer_prompt(
+    *,
+    task: TaskEnvelope,
+    contract: Contract,
+    runtime_inventory_lines: list[str],
+) -> str:
+    task_json = json.dumps(
+        {
+            "task_id": str(task.task_id),
+            "language": task.language,
+            "mode": task.mode.value,
+            "user_prompt": task.user_prompt,
+            "context": task.context.model_dump(mode="json"),
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+    contract_json = json.dumps(contract.model_dump(mode="json"), ensure_ascii=False, indent=2)
+    runtime_lines = "\n".join(runtime_inventory_lines)
+
+    return f"""
+Ты Contract Reviewer. Твоя задача: проверить контракт на соответствие исходной задаче.
+Верни только JSON, который соответствует целевой схеме.
+
+Что нужно проверить:
+- missing_requirements: требования из user_prompt/context, которые потерялись в контракте;
+- hallucinated_requirements: придуманные пути, ограничения или поведение, не подтвержденные задачей и context;
+- weakened_requirements: контракт слишком расплывчат или недостаточен для Coder и Test Planner;
+- clarification_questions: вопросы пользователю, только если задача реально неполна;
+- complexity: реальная оценка сложности для дальнейших итераций.
+
+Правила:
+- не одобряй контракт, если в нем потеряны требования, есть придумки или он недостаточно точен;
+- если дальше нельзя двигаться без ответа пользователя, выбери clarify_user;
+- для lowcode_binding отдельно проверь output format, json key, lua shape и helper constraints;
+- опирайся на exact runtime paths и не считай выдуманные path допустимыми.
+
+Task envelope:
+{task_json}
+
+Available exact paths:
+{runtime_lines or "- <no runtime paths available>"}
+
+Contract:
+{contract_json}
+""".strip()
+
+
 __all__ = [
     "CODE_PROMPT_PREFIX",
     "JSON_PROMPT_PREFIX",
     "JSON_REPAIR_PROMPT_TEMPLATE",
     "build_code_generation_prompt",
     "build_contract_builder_prompt",
+    "build_contract_reviewer_prompt",
     "build_json_generation_prompt",
     "build_json_repair_prompt",
 ]
