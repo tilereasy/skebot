@@ -1,4 +1,7 @@
+from uuid import UUID
+
 from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, NonNegativeInt
 
 from skebot_core.app_factory import create_app
 from skebot_core.artifact_store import ArtifactStoreNotFoundError, SQLiteArtifactStore
@@ -8,11 +11,21 @@ from skebot_core.contract_builder import ContractBuilder
 from skebot_core.contract_reviewer import ContractReviewer
 from skebot_core.executor_client import ExecutorHTTPClient
 from skebot_core.llm_adapter import OllamaLLMAdapter
-from skebot_core.orchestrator import PipelineOrchestrator
-from skebot_core.schemas import TaskEnvelope
+from skebot_core.orchestrator import OrchestrationResult, PipelineOrchestrator
+from skebot_core.schemas import AgentEventStatus, TaskEnvelope, WorkflowStage
 from skebot_core.test_planner import TestPlanner
 from skebot_core.test_plan_reviewer import TestPlanReviewer
 from skebot_core.tester import Tester
+
+
+class PipelineRunResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    job_id: UUID
+    status: AgentEventStatus
+    current_stage: WorkflowStage
+    iteration_count: NonNegativeInt
+    stop_reason: str
 
 
 app = create_app("backend-orchestrator")
@@ -64,33 +77,37 @@ def _get_latest_task_envelope(job_id: str) -> TaskEnvelope:
     return TaskEnvelope.model_validate(artifacts[-1].payload_json)
 
 
-@app.post("/jobs/run")
-async def run_job(task: TaskEnvelope) -> dict:
+def _serialize_pipeline_result(result: OrchestrationResult) -> PipelineRunResponse:
+    return PipelineRunResponse(
+        job_id=result.job_id,
+        status=result.status,
+        current_stage=result.current_stage,
+        iteration_count=result.iteration_count,
+        stop_reason=result.stop_reason,
+    )
+
+
+@app.post(
+    "/pipeline/run",
+    response_model=PipelineRunResponse,
+    tags=["orchestration"],
+    summary="Run full agent generation pipeline",
+)
+@app.post("/jobs/run", response_model=PipelineRunResponse, include_in_schema=False)
+async def run_job(task: TaskEnvelope) -> PipelineRunResponse:
     result = app.state.orchestrator.start_job(task)
-    return {
-        "job_id": str(result.job_id),
-        "status": result.status.value,
-        "current_stage": result.current_stage.value,
-        "iteration_count": result.iteration_count,
-        "stop_reason": result.stop_reason,
-    }
+    return _serialize_pipeline_result(result)
 
 
-@app.post("/jobs/{job_id}/resume")
-async def resume_job(job_id: str) -> dict:
+@app.post("/jobs/{job_id}/resume", response_model=PipelineRunResponse)
+async def resume_job(job_id: str) -> PipelineRunResponse:
     try:
         result = app.state.orchestrator.resume_job(job_id)
     except ArtifactStoreNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {
-        "job_id": str(result.job_id),
-        "status": result.status.value,
-        "current_stage": result.current_stage.value,
-        "iteration_count": result.iteration_count,
-        "stop_reason": result.stop_reason,
-    }
+    return _serialize_pipeline_result(result)
 
 
 @app.get("/jobs/{job_id}/history")
