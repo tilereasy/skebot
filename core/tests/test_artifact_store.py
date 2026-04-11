@@ -43,6 +43,8 @@ class SQLiteArtifactStoreTest(unittest.TestCase):
                 "events",
                 "execution_runs",
                 "retrieval_hits",
+                "clarification_threads",
+                "clarification_entries",
             }.issubset(table_names)
         )
 
@@ -92,6 +94,19 @@ class SQLiteArtifactStoreTest(unittest.TestCase):
             source_ref="template:last-array-element",
             score=0.92,
         )
+        clarification = self.store.create_clarification_request(
+            job.id,
+            task_id=contract_v2.task_id,
+            contract_version=contract_v2.version,
+            source_stage=WorkflowStage.CONTRACT_REVIEW,
+            questions=["Что делать с пустым массивом emails?"],
+            asked_by="reviewer",
+        )
+        self.store.answer_clarification_request(
+            clarification.id,
+            answers=["Вернуть nil."],
+            answered_by="user",
+        )
         updated_job = self.store.update_job(
             job.id,
             status=AgentEventStatus.COMPLETED,
@@ -119,6 +134,9 @@ class SQLiteArtifactStoreTest(unittest.TestCase):
         self.assertEqual(history.execution_runs[0].execution_id, execution_result.execution_id)
         self.assertEqual(len(history.retrieval_hits), 1)
         self.assertEqual(history.retrieval_hits[0].source_ref, "template:last-array-element")
+        self.assertEqual(len(history.clarifications), 1)
+        self.assertEqual(history.clarifications[0].contract_version, 2)
+        self.assertEqual(history.clarifications[0].entries[0].answer, "Вернуть nil.")
 
 
 if __name__ == "__main__":

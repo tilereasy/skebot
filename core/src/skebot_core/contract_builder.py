@@ -194,7 +194,8 @@ class ContractBuilder:
         job_id: UUID | str | None = None,
     ) -> Contract:
         inventory = self._build_inventory(task)
-        task_type = self._classify_task_type(task, inventory)
+        task_text = self._task_text(task)
+        task_type = self._classify_task_type(task_text, task.context.existing_code, inventory)
         prompt = self._build_prompt(task, inventory, task_type)
 
         try:
@@ -209,16 +210,20 @@ class ContractBuilder:
             )
         except LLMAdapterError as exc:
             logger.warning("contract_builder_fallback task_id=%s error=%s", task.task_id, exc)
-            draft = self._heuristic_draft(task, inventory, task_type)
+            draft = self._heuristic_draft(task, inventory, task_text, task_type)
 
-        contract = self._normalize_contract(task, draft, inventory, task_type, job_id)
+        contract = self._normalize_contract(task, draft, inventory, task_text, task_type, job_id)
 
         if self._artifact_store is not None and job_id is not None:
             self._artifact_store.save_artifact(job_id, self._config.artifact_type, contract, version=contract.version)
             self._artifact_store.append_event(
                 job_id,
                 stage=WorkflowStage.CONTRACT_BUILD,
-                status=AgentEventStatus.WAITING_USER if contract.incomplete_task else AgentEventStatus.COMPLETED,
+                status=(
+                    AgentEventStatus.WAITING_USER_CLARIFICATION
+                    if contract.incomplete_task
+                    else AgentEventStatus.COMPLETED
+                ),
                 summary=(
                     "Contract Builder сформировал контракт, требуется уточнение пользователя"
                     if contract.incomplete_task
@@ -249,17 +254,25 @@ class ContractBuilder:
         task: TaskEnvelope,
         draft: ContractBuilderDraft,
         inventory: list[RuntimePathDescriptor],
+        task_text: str,
         task_type: str,
         job_id: UUID | str | None,
     ) -> Contract:
         version = self._resolve_contract_version(job_id)
-        inputs = self._normalize_inputs(task, draft, inventory, task_type)
-        lowcode_spec = self._resolve_lowcode_spec(task, draft, inputs, task_type)
-        outputs = self._normalize_outputs(task, draft, inputs, lowcode_spec, task_type)
+        inputs = self._normalize_inputs(task, draft, inventory, task_type, task_text)
+        lowcode_spec = self._resolve_lowcode_spec(task, draft, inputs, task_type, task_text)
+        outputs = self._normalize_outputs(task, draft, inputs, lowcode_spec, task_type, task_text)
 
         missing_information = self._normalize_text_list(draft.missing_information)
         clarification_questions = self._normalize_text_list(draft.clarification_questions)
-        self._append_missing_information_for_unresolved_context(task, inputs, task_type, missing_information, clarification_questions)
+        self._append_missing_information_for_unresolved_context(
+            task,
+            inputs,
+            task_text,
+            task_type,
+            missing_information,
+            clarification_questions,
+        )
 
         incomplete_task = bool(missing_information or clarification_questions)
         if incomplete_task and not clarification_questions:
@@ -269,7 +282,7 @@ class ContractBuilder:
         edge_cases = self._normalize_edge_cases(draft.edge_cases, inputs)
         acceptance_criteria = self._normalize_acceptance_criteria(draft.acceptance_criteria)
         expected_behavior = self._normalize_expected_behavior(draft.expected_behavior, inputs, outputs, task_type)
-        goal = self._normalize_goal(draft.goal, inputs, outputs, task_type, task.user_prompt)
+        goal = self._normalize_goal(draft.goal, inputs, outputs, task_type, task_text)
 
         return Contract(
             contract_id=uuid4(),
@@ -293,9 +306,10 @@ class ContractBuilder:
         draft: ContractBuilderDraft,
         inventory: list[RuntimePathDescriptor],
         task_type: str,
+        task_text: str,
     ) -> list[ContractInput]:
         inventory_by_path = {item.path: item for item in inventory}
-        selected_descriptors = self._select_candidate_inputs(task, inventory, task_type)
+        selected_descriptors = self._select_candidate_inputs(task_text, task_type, inventory)
         results: list[ContractInput] = []
         seen_paths: set[str] = set()
 
@@ -343,15 +357,16 @@ class ContractBuilder:
         inputs: list[ContractInput],
         lowcode_spec: LowcodeBindingSpec,
         task_type: str,
+        task_text: str,
     ) -> list[ContractOutput]:
         draft_output = draft.outputs[0] if draft.outputs else DraftOutput()
         output_name = self._normalize_name(draft_output.name) or lowcode_spec.json_key or self._infer_output_key(
-            task.user_prompt,
+            task_text,
             inputs,
             task_type,
         )
         value_type = self._normalize_type_name(draft_output.value_type) or self._infer_output_value_type(
-            task.user_prompt,
+            task_text,
             inputs,
             task_type,
         )
@@ -370,13 +385,14 @@ class ContractBuilder:
         draft: ContractBuilderDraft,
         inputs: list[ContractInput],
         task_type: str,
+        task_text: str,
     ) -> LowcodeBindingSpec:
         if task.mode != TaskMode.LOWCODE_BINDING:
             return LowcodeBindingSpec()
 
         spec = draft.lowcode_binding or LowcodeBindingSpec()
         json_key = self._normalize_name(spec.json_key) or self._infer_existing_code_output_key(task) or self._infer_output_key(
-            task.user_prompt,
+            task_text,
             inputs,
             task_type,
         )
@@ -469,6 +485,7 @@ class ContractBuilder:
         self,
         task: TaskEnvelope,
         inputs: list[ContractInput],
+        task_text: str,
         task_type: str,
         missing_information: list[str],
         clarification_questions: list[str],
@@ -479,7 +496,7 @@ class ContractBuilder:
         if task_type == "code_extension" and not task.context.existing_code:
             missing_information.append("Отсутствует existing_code для задачи на дополнение кода.")
             clarification_questions.append("Пришли existing_code, который нужно дополнить или исправить.")
-        if task_type == "time_conversion" and not self._detect_time_target_format(task.user_prompt):
+        if task_type == "time_conversion" and not self._detect_time_target_format(task_text):
             missing_information.append("Не указан целевой формат времени.")
             clarification_questions.append("В какой формат нужно конвертировать время: ISO 8601, unix timestamp или другой?")
 
@@ -487,10 +504,11 @@ class ContractBuilder:
         self,
         task: TaskEnvelope,
         inventory: list[RuntimePathDescriptor],
+        task_text: str,
         task_type: str,
     ) -> ContractBuilderDraft:
-        inputs = self._select_candidate_inputs(task, inventory, task_type)
-        output_key = self._infer_existing_code_output_key(task) or self._infer_output_key(task.user_prompt, [
+        inputs = self._select_candidate_inputs(task_text, task_type, inventory)
+        output_key = self._infer_existing_code_output_key(task) or self._infer_output_key(task_text, [
             ContractInput(name=item.name, path=item.path, source=item.source, type=item.type_name, required=True)
             for item in inputs
         ], task_type)
@@ -522,7 +540,7 @@ class ContractBuilder:
                     name=output_key,
                     format="json_lua_binding" if task.mode == TaskMode.LOWCODE_BINDING else "json",
                     value_type=self._infer_output_value_type(
-                        task.user_prompt,
+                        task_text,
                         [
                             ContractInput(
                                 name=item.name,
@@ -613,9 +631,14 @@ class ContractBuilder:
                     tokens.update(self._collect_sample_tokens(item))
         return tokens
 
-    def _classify_task_type(self, task: TaskEnvelope, inventory: list[RuntimePathDescriptor]) -> str:
-        prompt = task.user_prompt.casefold()
-        if task.context.existing_code and any(keyword in prompt for keyword in TASK_TYPE_KEYWORDS[0][1]):
+    def _classify_task_type(
+        self,
+        task_text: str,
+        existing_code: str | None,
+        inventory: list[RuntimePathDescriptor],
+    ) -> str:
+        prompt = task_text.casefold()
+        if existing_code and any(keyword in prompt for keyword in TASK_TYPE_KEYWORDS[0][1]):
             return "code_extension"
         if any(token in prompt for token in {"сконверт", "конверт", "формат"}) and any(
             {"time", "timestamp", "date", "createdat", "updatedat", "unix", "utc"} & item.tokens
@@ -631,11 +654,11 @@ class ContractBuilder:
 
     def _select_candidate_inputs(
         self,
-        task: TaskEnvelope,
-        inventory: list[RuntimePathDescriptor],
+        task_text: str,
         task_type: str,
+        inventory: list[RuntimePathDescriptor],
     ) -> list[RuntimePathDescriptor]:
-        prompt_tokens = set(self._tokenize(task.user_prompt))
+        prompt_tokens = set(self._tokenize(task_text))
         candidates: list[tuple[int, RuntimePathDescriptor]] = []
 
         for descriptor in inventory:
@@ -664,7 +687,7 @@ class ContractBuilder:
             non_context = [item for item in inventory if not item.path.startswith("context.")]
             if len(non_context) == 1:
                 return [non_context[0]]
-            if task_type == "code_extension" and task.context.existing_code:
+            if task_type == "code_extension":
                 existing = next((item for item in inventory if item.path == "context.existing_code"), None)
                 return [existing] if existing else []
             return []
@@ -950,6 +973,16 @@ class ContractBuilder:
         if "unix" in prompt_lc or "timestamp" in prompt_lc or "таймстамп" in prompt_lc:
             return "unix"
         return None
+
+    def _task_text(self, task: TaskEnvelope) -> str:
+        answered_lines = [
+            f"{item.question} Ответ: {item.answer}"
+            for item in task.context.clarification_history
+            if item.answer
+        ]
+        if not answered_lines:
+            return task.user_prompt
+        return task.user_prompt + "\n" + "\n".join(answered_lines)
 
 
 __all__ = [

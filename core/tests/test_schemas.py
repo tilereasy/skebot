@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from skebot_core.schemas import (
     AGENT_EVENT_EXAMPLE,
     ARTIFACT_EXAMPLES,
+    CLARIFICATION_TURN_EXAMPLE,
     CONTRACT_EXAMPLE,
     COMPLEXITY_ESTIMATE_EXAMPLE,
     EXECUTION_RESULT_EXAMPLE,
@@ -15,6 +16,7 @@ from skebot_core.schemas import (
     REVIEW_DECISION_EXAMPLE,
     TEST_PLAN_EXAMPLE,
     AgentEvent,
+    ClarificationTurn,
     ComplexityEstimate,
     Contract,
     ExecutionResult,
@@ -106,6 +108,16 @@ class AgentEventValidationTest(unittest.TestCase):
 
         with self.assertRaises(ValidationError):
             AgentEvent.model_validate(payload)
+
+
+class ClarificationTurnValidationTest(unittest.TestCase):
+    def test_answer_metadata_must_be_consistent(self) -> None:
+        payload = copy.deepcopy(CLARIFICATION_TURN_EXAMPLE)
+        payload["answer"] = "ISO 8601"
+        payload["answered_by"] = None
+
+        with self.assertRaises(ValidationError):
+            ClarificationTurn.model_validate(payload)
 
 
 if __name__ == "__main__":

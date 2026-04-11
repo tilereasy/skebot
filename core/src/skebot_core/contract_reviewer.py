@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -16,6 +17,7 @@ from skebot_core.llm_adapter import GenerationSettings, LLMAdapter, LLMAdapterEr
 from skebot_core.prompts import build_contract_reviewer_prompt
 from skebot_core.schemas import (
     AgentEventStatus,
+    ClarificationRequest,
     ComplexityEstimate,
     ComplexityLevel,
     Contract,
@@ -153,6 +155,39 @@ class ContractReviewer:
         complexity = self._normalize_complexity(task, contract, draft.complexity, review, signals)
 
         if self._artifact_store is not None and job_id is not None:
+            task_history = self._artifact_store.list_job_artifacts(job_id, artifact_type="task_envelope")
+            if not task_history:
+                self._artifact_store.save_artifact(job_id, "task_envelope", task, version=1)
+
+            clarification_request: ClarificationRequest | None = None
+            if review.decision == ReviewDecisionType.CLARIFY_USER:
+                asked_at = datetime.now(timezone.utc)
+                stored_request = self._artifact_store.create_clarification_request(
+                    job_id,
+                    task_id=task.task_id,
+                    contract_version=contract.version,
+                    source_stage=WorkflowStage.CONTRACT_REVIEW,
+                    questions=review.clarification_questions,
+                    asked_by="reviewer",
+                    blocking=True,
+                    created_at=asked_at,
+                )
+                clarification_request = ClarificationRequest(
+                    clarification_id=stored_request.id,
+                    task_id=task.task_id,
+                    contract_version=contract.version,
+                    source_stage=WorkflowStage.CONTRACT_REVIEW,
+                    asked_by="reviewer",
+                    asked_at=asked_at,
+                    questions=review.clarification_questions,
+                    blocking=True,
+                )
+                self._artifact_store.save_artifact(
+                    job_id,
+                    "clarification_request",
+                    clarification_request,
+                )
+
             self._artifact_store.save_artifact(
                 job_id,
                 self._config.review_artifact_type,
@@ -166,7 +201,11 @@ class ContractReviewer:
                 version=contract.version,
             )
             stage = WorkflowStage.USER_CLARIFICATION if review.decision == ReviewDecisionType.CLARIFY_USER else WorkflowStage.CONTRACT_REVIEW
-            status = AgentEventStatus.WAITING_USER if review.decision == ReviewDecisionType.CLARIFY_USER else AgentEventStatus.COMPLETED
+            status = (
+                AgentEventStatus.WAITING_USER_CLARIFICATION
+                if review.decision == ReviewDecisionType.CLARIFY_USER
+                else AgentEventStatus.COMPLETED
+            )
             self._artifact_store.append_event(
                 job_id,
                 stage=stage,
@@ -176,6 +215,11 @@ class ContractReviewer:
                     "review_id": str(review.review_id),
                     "decision": review.decision.value,
                     "complexity_level": complexity.level.value,
+                    "clarification_id": (
+                        str(clarification_request.clarification_id)
+                        if clarification_request is not None
+                        else None
+                    ),
                 },
             )
             self._artifact_store.update_job(
@@ -308,7 +352,7 @@ class ContractReviewer:
         signals = ReviewSignals()
         inventory_paths = {item.path for item in inventory}
         contract_text = json.dumps(contract.model_dump(mode="json"), ensure_ascii=False).casefold()
-        prompt_lc = task.user_prompt.casefold()
+        prompt_lc = self._task_text(task).casefold()
 
         if contract.task_id != task.task_id:
             signals.hallucinated_requirements.append("Контракт привязан к другому task_id и не соответствует исходной задаче.")
@@ -729,6 +773,16 @@ class ContractReviewer:
     def _is_vague(self, value: str) -> bool:
         tokens = set(self._tokenize(value))
         return bool(tokens) and tokens.issubset(VAGUE_TERMS)
+
+    def _task_text(self, task: TaskEnvelope) -> str:
+        answered_lines = [
+            f"{item.question} Ответ: {item.answer}"
+            for item in task.context.clarification_history
+            if item.answer
+        ]
+        if not answered_lines:
+            return task.user_prompt
+        return task.user_prompt + "\n" + "\n".join(answered_lines)
 
 
 __all__ = [

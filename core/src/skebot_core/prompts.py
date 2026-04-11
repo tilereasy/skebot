@@ -65,6 +65,10 @@ def build_contract_builder_prompt(
 ) -> str:
     existing_code = task.context.existing_code or "<absent>"
     files_summary = json.dumps(task.context.model_dump(mode="json").get("files", []), ensure_ascii=False)
+    clarification_summary = json.dumps(
+        task.context.model_dump(mode="json").get("clarification_history", []),
+        ensure_ascii=False,
+    )
     runtime_lines = "\n".join(runtime_inventory_lines)
 
     return f"""
@@ -94,6 +98,9 @@ existing_code:
 
 files:
 {files_summary}
+
+clarification_history:
+{clarification_summary}
 """.strip()
 
 
@@ -103,13 +110,14 @@ def build_contract_reviewer_prompt(
     contract: Contract,
     runtime_inventory_lines: list[str],
 ) -> str:
+    context_payload = task.context.model_dump(mode="json")
     task_json = json.dumps(
         {
             "task_id": str(task.task_id),
             "language": task.language,
             "mode": task.mode.value,
             "user_prompt": task.user_prompt,
-            "context": task.context.model_dump(mode="json"),
+            "context": context_payload,
         },
         ensure_ascii=False,
         indent=2,

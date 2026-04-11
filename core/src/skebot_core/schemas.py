@@ -34,6 +34,7 @@ TASK_ENVELOPE_EXAMPLE = {
             }
         },
         "files": [],
+        "clarification_history": [],
     },
     "ui_settings": {
         "show_contract": True,
@@ -236,11 +237,25 @@ REPAIR_BRIEF_EXAMPLE = {
 CLARIFICATION_REQUEST_EXAMPLE = {
     "clarification_id": "276b63d7-bcb0-4b6b-bb1e-5ab0c583a1df",
     "task_id": "7348208d-a2ea-490d-9c35-f0fef55683e2",
+    "contract_version": 1,
     "source_stage": "contract_review",
+    "asked_by": "reviewer",
+    "asked_at": "2026-04-11T12:06:00Z",
     "questions": [
         "Что делать, если массив emails пустой: вернуть nil, пустую строку или не создавать поле?"
     ],
     "blocking": True,
+}
+
+CLARIFICATION_TURN_EXAMPLE = {
+    "question": "В какой формат нужно конвертировать время: ISO 8601, unix timestamp или другой?",
+    "asked_by": "reviewer",
+    "asked_at": "2026-04-11T12:06:00Z",
+    "answer": "Нужен ISO 8601.",
+    "answered_by": "user",
+    "answered_at": "2026-04-11T12:07:00Z",
+    "contract_version": 1,
+    "source_stage": "contract_review",
 }
 
 AGENT_EVENT_EXAMPLE = {
@@ -352,7 +367,13 @@ class AgentEventStatus(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     WAITING_USER = "waiting_user"
+    WAITING_USER_CLARIFICATION = "waiting_user_clarification"
     ABORTED = "aborted"
+
+
+class ClarificationStatus(StrEnum):
+    PENDING = "pending"
+    ANSWERED = "answered"
 
 
 class TaskContextFile(SchemaModel):
@@ -364,6 +385,7 @@ class TaskContext(SchemaModel):
     existing_code: str | None = None
     runtime_payload: dict[str, Any] | None = None
     files: list[TaskContextFile] = Field(default_factory=list)
+    clarification_history: list["ClarificationTurn"] = Field(default_factory=list)
 
 
 class UISettings(SchemaModel):
@@ -719,9 +741,55 @@ class ClarificationRequest(SchemaModel):
 
     clarification_id: UUID
     task_id: UUID
+    contract_version: PositiveInt
     source_stage: WorkflowStage
+    asked_by: NonEmptyString
+    asked_at: datetime
     questions: list[NonEmptyString] = Field(min_length=1)
     blocking: bool
+
+    @field_validator("asked_at")
+    @classmethod
+    def validate_asked_at(cls, value: datetime) -> datetime:
+        return _ensure_timezone_aware(value)
+
+
+class ClarificationTurn(SchemaModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        str_strip_whitespace=True,
+        json_schema_extra={"examples": [CLARIFICATION_TURN_EXAMPLE]},
+    )
+
+    question: NonEmptyString
+    asked_by: NonEmptyString
+    asked_at: datetime
+    answer: str | None = None
+    answered_by: NonEmptyString | None = None
+    answered_at: datetime | None = None
+    contract_version: PositiveInt
+    source_stage: WorkflowStage
+
+    @field_validator("asked_at")
+    @classmethod
+    def validate_turn_asked_at(cls, value: datetime) -> datetime:
+        return _ensure_timezone_aware(value)
+
+    @field_validator("answered_at")
+    @classmethod
+    def validate_turn_answered_at(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        return _ensure_timezone_aware(value)
+
+    @model_validator(mode="after")
+    def validate_answer_state(self) -> ClarificationTurn:
+        has_answer = self.answer is not None and self.answer.strip() != ""
+        if has_answer and (self.answered_by is None or self.answered_at is None):
+            raise ValueError("answered_by and answered_at are required when answer is present")
+        if not has_answer and (self.answered_by is not None or self.answered_at is not None):
+            raise ValueError("answer is required when answered_by or answered_at is present")
+        return self
 
 
 class AgentEvent(SchemaModel):
@@ -765,6 +833,7 @@ ARTIFACT_EXAMPLES = {
     ExecutionResult: EXECUTION_RESULT_EXAMPLE,
     RepairBrief: REPAIR_BRIEF_EXAMPLE,
     ClarificationRequest: CLARIFICATION_REQUEST_EXAMPLE,
+    ClarificationTurn: CLARIFICATION_TURN_EXAMPLE,
     AgentEvent: AGENT_EVENT_EXAMPLE,
 }
 
@@ -775,6 +844,7 @@ __all__ = [
     "AgentEvent",
     "AgentEventStatus",
     "CLARIFICATION_REQUEST_EXAMPLE",
+    "CLARIFICATION_TURN_EXAMPLE",
     "CODE_CANDIDATE_EXAMPLE",
     "COMPLEXITY_ESTIMATE_EXAMPLE",
     "CONTRACT_EXAMPLE",
@@ -783,6 +853,8 @@ __all__ = [
     "ComplexityEstimate",
     "ComplexityLevel",
     "ClarificationRequest",
+    "ClarificationStatus",
+    "ClarificationTurn",
     "Contract",
     "ContractInput",
     "ContractOutput",

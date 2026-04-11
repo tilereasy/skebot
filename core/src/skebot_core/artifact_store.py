@@ -14,7 +14,13 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
 
-from skebot_core.schemas import AgentEventStatus, ComplexityLevel, ExecutionStatus, WorkflowStage
+from skebot_core.schemas import (
+    AgentEventStatus,
+    ClarificationStatus,
+    ComplexityLevel,
+    ExecutionStatus,
+    WorkflowStage,
+)
 
 
 def _utcnow() -> datetime:
@@ -129,6 +135,31 @@ class StoredRetrievalHit(StoreModel):
     created_at: datetime
 
 
+class StoredClarificationEntry(StoreModel):
+    id: UUID
+    clarification_id: UUID
+    question_index: NonNegativeInt
+    question: str = Field(min_length=1)
+    answer: str | None = None
+    asked_by: str = Field(min_length=1)
+    asked_at: datetime
+    answered_by: str | None = None
+    answered_at: datetime | None = None
+
+
+class StoredClarificationThread(StoreModel):
+    id: UUID
+    job_id: UUID
+    task_id: UUID
+    contract_version: PositiveInt
+    source_stage: WorkflowStage
+    blocking: bool
+    status: ClarificationStatus
+    created_at: datetime
+    updated_at: datetime
+    entries: list[StoredClarificationEntry] = Field(default_factory=list)
+
+
 class JobHistory(StoreModel):
     session: StoredSession
     job: StoredJob
@@ -136,6 +167,7 @@ class JobHistory(StoreModel):
     events: list[StoredEvent]
     execution_runs: list[StoredExecutionRun] = Field(default_factory=list)
     retrieval_hits: list[StoredRetrievalHit] = Field(default_factory=list)
+    clarifications: list[StoredClarificationThread] = Field(default_factory=list)
 
 
 class ArtifactStoreError(RuntimeError):
@@ -227,11 +259,40 @@ class SQLiteArtifactStore:
                     FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS clarification_threads (
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    contract_version INTEGER NOT NULL CHECK(contract_version > 0),
+                    source_stage TEXT NOT NULL,
+                    blocking INTEGER NOT NULL CHECK(blocking IN (0, 1)),
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS clarification_entries (
+                    id TEXT PRIMARY KEY,
+                    clarification_id TEXT NOT NULL,
+                    question_index INTEGER NOT NULL CHECK(question_index >= 0),
+                    question TEXT NOT NULL,
+                    answer TEXT,
+                    asked_by TEXT NOT NULL,
+                    asked_at TEXT NOT NULL,
+                    answered_by TEXT,
+                    answered_at TEXT,
+                    FOREIGN KEY(clarification_id) REFERENCES clarification_threads(id) ON DELETE CASCADE,
+                    UNIQUE(clarification_id, question_index)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_jobs_session_id ON jobs(session_id);
                 CREATE INDEX IF NOT EXISTS idx_artifacts_job_created_at ON artifacts(job_id, created_at);
                 CREATE INDEX IF NOT EXISTS idx_events_job_created_at ON events(job_id, created_at);
                 CREATE INDEX IF NOT EXISTS idx_execution_runs_job_created_at ON execution_runs(job_id, created_at);
                 CREATE INDEX IF NOT EXISTS idx_retrieval_hits_job_created_at ON retrieval_hits(job_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_clarification_threads_job_created_at ON clarification_threads(job_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_clarification_entries_request_question_index ON clarification_entries(clarification_id, question_index);
                 """
             )
 
@@ -613,6 +674,200 @@ class SQLiteArtifactStore:
             ).fetchall()
         return [self._retrieval_hit_from_row(row) for row in rows]
 
+    def create_clarification_request(
+        self,
+        job_id: UUID | str,
+        *,
+        task_id: UUID | str,
+        contract_version: int,
+        source_stage: WorkflowStage,
+        questions: list[str],
+        asked_by: str,
+        blocking: bool = True,
+        clarification_id: UUID | str | None = None,
+        created_at: datetime | None = None,
+    ) -> StoredClarificationThread:
+        if not questions:
+            raise ValueError("questions must not be empty")
+
+        created = _ensure_datetime(created_at)
+        record = StoredClarificationThread(
+            id=_normalize_uuid(clarification_id),
+            job_id=str(UUID(str(job_id))),
+            task_id=str(UUID(str(task_id))),
+            contract_version=contract_version,
+            source_stage=source_stage,
+            blocking=blocking,
+            status=ClarificationStatus.PENDING,
+            created_at=created,
+            updated_at=created,
+            entries=[],
+        )
+        record.entries = [
+            StoredClarificationEntry(
+                id=_normalize_uuid(None),
+                clarification_id=record.id,
+                question_index=index,
+                question=question,
+                asked_by=asked_by,
+                asked_at=created,
+            )
+            for index, question in enumerate(questions)
+        ]
+
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO clarification_threads (
+                    id, job_id, task_id, contract_version, source_stage, blocking,
+                    status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(record.id),
+                    str(record.job_id),
+                    str(record.task_id),
+                    record.contract_version,
+                    record.source_stage.value,
+                    int(record.blocking),
+                    record.status.value,
+                    record.created_at.isoformat(),
+                    record.updated_at.isoformat(),
+                ),
+            )
+            connection.executemany(
+                """
+                INSERT INTO clarification_entries (
+                    id, clarification_id, question_index, question, answer,
+                    asked_by, asked_at, answered_by, answered_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        str(entry.id),
+                        str(record.id),
+                        entry.question_index,
+                        entry.question,
+                        entry.answer,
+                        entry.asked_by,
+                        entry.asked_at.isoformat(),
+                        entry.answered_by,
+                        entry.answered_at.isoformat() if entry.answered_at else None,
+                    )
+                    for entry in record.entries
+                ],
+            )
+        return record
+
+    def answer_clarification_request(
+        self,
+        clarification_id: UUID | str,
+        *,
+        answers: list[str],
+        answered_by: str,
+        answered_at: datetime | None = None,
+    ) -> StoredClarificationThread:
+        thread = self.get_clarification_request(clarification_id)
+        if thread.status != ClarificationStatus.PENDING:
+            raise ValueError(f"Clarification request {clarification_id} is already answered")
+        if len(answers) != len(thread.entries):
+            raise ValueError("answers count must match questions count")
+
+        answered_time = _ensure_datetime(answered_at)
+        with self._connect() as connection:
+            for entry, answer in zip(thread.entries, answers, strict=True):
+                normalized_answer = answer.strip()
+                if not normalized_answer:
+                    raise ValueError("answers must not contain empty items")
+                connection.execute(
+                    """
+                    UPDATE clarification_entries
+                    SET answer = ?, answered_by = ?, answered_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        normalized_answer,
+                        answered_by,
+                        answered_time.isoformat(),
+                        str(entry.id),
+                    ),
+                )
+
+            connection.execute(
+                """
+                UPDATE clarification_threads
+                SET status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    ClarificationStatus.ANSWERED.value,
+                    answered_time.isoformat(),
+                    str(thread.id),
+                ),
+            )
+        return self.get_clarification_request(clarification_id)
+
+    def get_clarification_request(self, clarification_id: UUID | str) -> StoredClarificationThread:
+        clarification_key = str(UUID(str(clarification_id)))
+        with self._connect() as connection:
+            thread_row = connection.execute(
+                """
+                SELECT id, job_id, task_id, contract_version, source_stage, blocking,
+                       status, created_at, updated_at
+                FROM clarification_threads
+                WHERE id = ?
+                """,
+                (clarification_key,),
+            ).fetchone()
+            if thread_row is None:
+                raise ArtifactStoreNotFoundError(f"Clarification request {clarification_id} was not found")
+            entry_rows = connection.execute(
+                """
+                SELECT id, clarification_id, question_index, question, answer,
+                       asked_by, asked_at, answered_by, answered_at
+                FROM clarification_entries
+                WHERE clarification_id = ?
+                ORDER BY question_index ASC
+                """,
+                (clarification_key,),
+            ).fetchall()
+        return self._clarification_thread_from_row(thread_row, entry_rows)
+
+    def list_job_clarification_requests(self, job_id: UUID | str) -> list[StoredClarificationThread]:
+        job_key = str(UUID(str(job_id)))
+        with self._connect() as connection:
+            thread_rows = connection.execute(
+                """
+                SELECT id, job_id, task_id, contract_version, source_stage, blocking,
+                       status, created_at, updated_at
+                FROM clarification_threads
+                WHERE job_id = ?
+                ORDER BY created_at ASC
+                """,
+                (job_key,),
+            ).fetchall()
+            entry_rows = connection.execute(
+                """
+                SELECT e.id, e.clarification_id, e.question_index, e.question, e.answer,
+                       e.asked_by, e.asked_at, e.answered_by, e.answered_at
+                FROM clarification_entries e
+                JOIN clarification_threads t ON t.id = e.clarification_id
+                WHERE t.job_id = ?
+                ORDER BY e.clarification_id ASC, e.question_index ASC
+                """,
+                (job_key,),
+            ).fetchall()
+
+        entries_by_thread: dict[str, list[sqlite3.Row]] = {}
+        for row in entry_rows:
+            entries_by_thread.setdefault(row["clarification_id"], []).append(row)
+        return [
+            self._clarification_thread_from_row(row, entries_by_thread.get(row["id"], []))
+            for row in thread_rows
+        ]
+
     def get_job_history(self, job_id: UUID | str) -> JobHistory:
         job = self.get_job(job_id)
         return JobHistory(
@@ -622,6 +877,7 @@ class SQLiteArtifactStore:
             events=self.list_job_events(job.id),
             execution_runs=self.list_execution_runs(job.id),
             retrieval_hits=self.list_retrieval_hits(job.id),
+            clarifications=self.list_job_clarification_requests(job.id),
         )
 
     def _normalize_payload(self, payload: Any) -> Any:
@@ -711,6 +967,37 @@ class SQLiteArtifactStore:
             created_at=row["created_at"],
         )
 
+    def _clarification_entry_from_row(self, row: sqlite3.Row) -> StoredClarificationEntry:
+        return StoredClarificationEntry(
+            id=row["id"],
+            clarification_id=row["clarification_id"],
+            question_index=row["question_index"],
+            question=row["question"],
+            answer=row["answer"],
+            asked_by=row["asked_by"],
+            asked_at=row["asked_at"],
+            answered_by=row["answered_by"],
+            answered_at=row["answered_at"],
+        )
+
+    def _clarification_thread_from_row(
+        self,
+        row: sqlite3.Row,
+        entry_rows: list[sqlite3.Row],
+    ) -> StoredClarificationThread:
+        return StoredClarificationThread(
+            id=row["id"],
+            job_id=row["job_id"],
+            task_id=row["task_id"],
+            contract_version=row["contract_version"],
+            source_stage=row["source_stage"],
+            blocking=bool(row["blocking"]),
+            status=row["status"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            entries=[self._clarification_entry_from_row(entry_row) for entry_row in entry_rows],
+        )
+
 
 __all__ = [
     "ArtifactStoreConfig",
@@ -722,6 +1009,8 @@ __all__ = [
     "StoredEvent",
     "StoredExecutionRun",
     "StoredJob",
+    "StoredClarificationEntry",
+    "StoredClarificationThread",
     "StoredRetrievalHit",
     "StoredSession",
 ]

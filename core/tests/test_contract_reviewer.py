@@ -206,6 +206,81 @@ class ContractReviewerTest(unittest.TestCase):
         self.assertEqual(complexity.level, ComplexityLevel.MEDIUM)
         self.assertEqual(complexity.max_total_iterations, COMPLEXITY_ESTIMATE_EXAMPLE["max_total_iterations"])
 
+    def test_reviewer_persists_clarification_request_when_user_input_is_required(self) -> None:
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        store = SQLiteArtifactStore(
+            ArtifactStoreConfig(database_path=str(Path(tempdir.name) / "artifact-store.sqlite3"))
+        )
+        session = store.create_session(TASK_ENVELOPE_EXAMPLE["ui_settings"])
+        job = store.create_job(
+            session.id,
+            status=AgentEventStatus.IN_PROGRESS,
+            current_stage=WorkflowStage.CONTRACT_REVIEW,
+            complexity_level=ComplexityLevel.SIMPLE,
+        )
+        task = make_task(
+            "Сконвертируй createdAt в нужный формат",
+            {"wf": {"vars": {"createdAt": 1710000000}}},
+        )
+        payload = copy.deepcopy(CONTRACT_EXAMPLE)
+        payload["task_id"] = str(task.task_id)
+        payload["goal"] = "Сконвертировать createdAt и вернуть convertedTime"
+        payload["expected_behavior"] = [
+            "Считать createdAt из wf.vars.createdAt",
+            "Вернуть сконвертированное время в ключе convertedTime",
+        ]
+        payload["inputs"] = [
+            {
+                "name": "createdAt",
+                "path": "wf.vars.createdAt",
+                "source": "wf.vars",
+                "type": "number",
+                "required": True,
+            }
+        ]
+        payload["outputs"] = [
+            {
+                "name": "convertedTime",
+                "format": "json_lua_binding",
+                "value_type": "string",
+            }
+        ]
+        payload["constraints"] = [
+            "task_type:time_conversion",
+            "use_direct_data_access",
+            "no_jsonpath",
+            "wrap_lua_in_jsonstring",
+            "prefer_minimal_solution",
+            "respect_lowcode_runtime",
+            "json_output_key:convertedTime",
+            "lua_shape:return_expression",
+            "lua_helpers:none",
+        ]
+        payload["missing_information"] = ["Не указан целевой формат времени."]
+        payload["clarification_questions"] = [
+            "В какой формат нужно конвертировать время: ISO 8601, unix timestamp или другой?"
+        ]
+        payload["incomplete_task"] = True
+        contract = Contract.model_validate(payload)
+        reviewer = ContractReviewer(FailingLLMAdapter(), artifact_store=store)
+
+        review, _ = reviewer.review_contract(task, contract, job_id=job.id)
+        stored_job = store.get_job(job.id)
+        clarifications = store.list_job_clarification_requests(job.id)
+        task_history = store.list_job_artifacts(job.id, artifact_type="task_envelope")
+
+        self.assertEqual(review.decision, ReviewDecisionType.CLARIFY_USER)
+        self.assertEqual(stored_job.status, AgentEventStatus.WAITING_USER_CLARIFICATION)
+        self.assertEqual(stored_job.current_stage, WorkflowStage.USER_CLARIFICATION)
+        self.assertEqual(len(clarifications), 1)
+        self.assertEqual(clarifications[0].contract_version, contract.version)
+        self.assertEqual(
+            clarifications[0].entries[0].question,
+            "В какой формат нужно конвертировать время: ISO 8601, unix timestamp или другой?",
+        )
+        self.assertEqual([artifact.version for artifact in task_history], [1])
+
     def test_reviewer_persists_review_and_complexity_artifacts(self) -> None:
         tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(tempdir.cleanup)
@@ -233,9 +308,9 @@ class ContractReviewerTest(unittest.TestCase):
         self.assertEqual(review.decision, ReviewDecisionType.APPROVE)
         self.assertEqual(
             [artifact.artifact_type for artifact in history.artifacts],
-            ["complexity_estimate", "contract_review_decision"],
+            ["complexity_estimate", "contract_review_decision", "task_envelope"],
         )
-        self.assertEqual([artifact.version for artifact in history.artifacts], [1, 1])
+        self.assertEqual([artifact.version for artifact in history.artifacts], [1, 1, 1])
         self.assertEqual(len(history.events), 1)
         self.assertEqual(stored_job.complexity_level, complexity.level)
         self.assertEqual(stored_job.current_stage, WorkflowStage.CONTRACT_REVIEW)
