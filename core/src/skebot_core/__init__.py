@@ -71,6 +71,10 @@ from skebot_core.test_plan_reviewer import (
     TestPlanReviewer,
     TestPlanReviewerConfig,
 )
+from skebot_core.tester import (
+    Tester,
+    TesterConfig,
+)
 from skebot_core.schemas import (
     ARTIFACT_EXAMPLES,
     AgentEvent,
@@ -204,4 +208,6 @@ __all__ = [
     "TestPlanCase",
     "UISettings",
     "WorkflowStage",
+    "Tester",
+    "TesterConfig",
 ]

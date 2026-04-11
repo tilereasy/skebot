@@ -10,6 +10,7 @@ from skebot_core.llm_adapter import OllamaLLMAdapter
 from skebot_core.schemas import TaskEnvelope
 from skebot_core.test_planner import TestPlanner
 from skebot_core.test_plan_reviewer import TestPlanReviewer
+from skebot_core.tester import Tester
 
 
 app = create_app("backend-orchestrator")
@@ -33,6 +34,9 @@ app.state.test_planner = TestPlanner(
 )
 app.state.test_plan_reviewer = TestPlanReviewer(
     llm_adapter=app.state.llm_adapter,
+    artifact_store=app.state.artifact_store,
+)
+app.state.tester = Tester(
     artifact_store=app.state.artifact_store,
 )
 app.state.clarification_workflow = ClarificationWorkflow(
