@@ -20,6 +20,12 @@ from skebot_core.clarification_workflow import (
     ClarificationWorkflow,
     ClarificationWorkflowConfig,
 )
+from skebot_core.coder import (
+    CodeCandidateDraft,
+    CodeEditContext,
+    Coder,
+    CoderConfig,
+)
 from skebot_core.contract_builder import (
     ContractBuilder,
     ContractBuilderConfig,
@@ -45,10 +51,13 @@ from skebot_core.llm_adapter import (
 )
 from skebot_core.prompts import (
     build_code_generation_prompt,
+    build_coder_from_contract_prompt,
+    build_coder_from_repair_brief_prompt,
     build_contract_builder_prompt,
     build_contract_reviewer_prompt,
     build_json_generation_prompt,
     build_json_repair_prompt,
+    build_test_plan_reviewer_prompt,
     build_test_planner_prompt,
 )
 from skebot_core.test_planner import (
@@ -56,6 +65,11 @@ from skebot_core.test_planner import (
     TestPlanDraft,
     TestPlanner,
     TestPlannerConfig,
+)
+from skebot_core.test_plan_reviewer import (
+    TestPlanReviewDraft,
+    TestPlanReviewer,
+    TestPlanReviewerConfig,
 )
 from skebot_core.schemas import (
     ARTIFACT_EXAMPLES,
@@ -112,7 +126,11 @@ __all__ = [
     "ClarificationWorkflow",
     "ClarificationWorkflowConfig",
     "CodeCandidate",
+    "CodeCandidateDraft",
     "CodeCandidateSource",
+    "CodeEditContext",
+    "Coder",
+    "CoderConfig",
     "ComplexityEstimate",
     "ComplexityEstimateDraft",
     "ComplexityLevel",
@@ -145,10 +163,13 @@ __all__ = [
     "OllamaLLMAdapter",
     "Priority",
     "build_code_generation_prompt",
+    "build_coder_from_contract_prompt",
+    "build_coder_from_repair_brief_prompt",
     "build_contract_builder_prompt",
     "build_contract_reviewer_prompt",
     "build_json_generation_prompt",
     "build_json_repair_prompt",
+    "build_test_plan_reviewer_prompt",
     "build_test_planner_prompt",
     "ContractReviewDraft",
     "ContractReviewer",
@@ -172,6 +193,9 @@ __all__ = [
     "TaskContextFile",
     "TaskEnvelope",
     "TaskMode",
+    "TestPlanReviewDraft",
+    "TestPlanReviewer",
+    "TestPlanReviewerConfig",
     "TestPlanDraft",
     "TestPlanner",
     "TestPlannerConfig",

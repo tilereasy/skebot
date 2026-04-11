@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from skebot_core.schemas import Contract, TaskEnvelope
+from skebot_core.schemas import Contract, RepairBrief, TaskEnvelope, TestPlan
 
 
 JSON_PROMPT_PREFIX = (
@@ -174,6 +174,112 @@ Contract:
 """.strip()
 
 
+def build_test_plan_reviewer_prompt(*, contract: Contract, test_plan: TestPlan) -> str:
+    contract_json = json.dumps(contract.model_dump(mode="json"), ensure_ascii=False, indent=2)
+    test_plan_json = json.dumps(test_plan.model_dump(mode="json"), ensure_ascii=False, indent=2)
+
+    return f"""
+Ты Test Plan Reviewer. Твоя задача: проверить TestPlan на соответствие контракту.
+Верни только JSON, который соответствует целевой схеме.
+
+Проверь:
+- есть ли test case на основную задачу;
+- есть ли минимум один case на каждый пункт contract.edge_cases;
+- не заменены ли реальные требования упрощенными или удобными;
+- нет ли test cases на выдуманные требования, не подтвержденные контрактом;
+- можно ли по этому плану реально породить исполнимые black-box tests.
+
+Правила:
+- если happy path отсутствует или ослаблен, это regenerate;
+- если edge cases из контракта не покрыты, это regenerate;
+- если test plan проверяет не тот output key, другой формат или придуманные условия, это hallucinated/weakened requirements;
+- input_setup и expected_observable должны быть исполнимыми JSON-объектами;
+- oracle_type должен быть machine-readable и достаточным для генерации тестов.
+
+Contract:
+{contract_json}
+
+TestPlan:
+{test_plan_json}
+""".strip()
+
+
+def build_coder_from_contract_prompt(
+    *,
+    contract: Contract,
+    retrieval_hints: list[str],
+    original_code: str | None,
+    allowed_change_areas: list[str],
+) -> str:
+    contract_json = json.dumps(contract.model_dump(mode="json"), ensure_ascii=False, indent=2)
+    retrieval_json = json.dumps(retrieval_hints, ensure_ascii=False, indent=2)
+    allowed_json = json.dumps(allowed_change_areas, ensure_ascii=False, indent=2)
+
+    return f"""
+Ты Coder. Твоя задача: по Contract сгенерировать CodeCandidate.
+Верни только JSON, который соответствует целевой схеме.
+
+Критические правила:
+- не используй user prompt, опирайся только на контракт и retrieval hints;
+- interface_summary.output_binding_keys должен совпадать с реальными top-level keys, которые отдает code;
+- если mode=lowcode_binding, code должен быть одной JSON-строкой с top-level keys;
+- значения в этой JSON-строке должны быть Lua-блоками внутри строк: `lua{{return ...}}lua` или `lua{{...}}lua`;
+- если задача про дополнение существующего кода, сохрани совместимость с original_code и меняй только allowed_change_areas;
+- если retrieval hints помогают, укажи их в retrieval_refs;
+- не добавляй prose, markdown и внешние комментарии.
+
+Contract:
+{contract_json}
+
+retrieval_hints:
+{retrieval_json}
+
+original_code:
+{original_code or "<absent>"}
+
+allowed_change_areas:
+{allowed_json}
+""".strip()
+
+
+def build_coder_from_repair_brief_prompt(
+    *,
+    repair_brief: RepairBrief,
+    retrieval_hints: list[str],
+    original_code: str,
+    allowed_change_areas: list[str],
+) -> str:
+    brief_json = json.dumps(repair_brief.model_dump(mode="json"), ensure_ascii=False, indent=2)
+    retrieval_json = json.dumps(retrieval_hints, ensure_ascii=False, indent=2)
+    allowed_json = json.dumps(allowed_change_areas, ensure_ascii=False, indent=2)
+
+    return f"""
+Ты Coder. Твоя задача: по RepairBrief сгенерировать исправленный CodeCandidate.
+Верни только JSON, который соответствует целевой схеме.
+
+Критические правила:
+- опирайся только на RepairBrief, original_code и retrieval hints;
+- исправляй только fix_targets и не нарушай do_not_change;
+- меняй только allowed_change_areas;
+- сохрани top-level interface existing code, если brief не разрешает менять его;
+- если mode=lowcode_binding, code должен быть одной JSON-строкой с Lua-блоками внутри строк;
+- interface_summary.output_binding_keys должен совпадать с реальными top-level keys кода;
+- укажи использованные retrieval hints в retrieval_refs.
+
+RepairBrief:
+{brief_json}
+
+retrieval_hints:
+{retrieval_json}
+
+original_code:
+{original_code}
+
+allowed_change_areas:
+{allowed_json}
+""".strip()
+
+
 __all__ = [
     "CODE_PROMPT_PREFIX",
     "JSON_PROMPT_PREFIX",
@@ -183,5 +289,8 @@ __all__ = [
     "build_contract_reviewer_prompt",
     "build_json_generation_prompt",
     "build_json_repair_prompt",
+    "build_coder_from_contract_prompt",
+    "build_coder_from_repair_brief_prompt",
+    "build_test_plan_reviewer_prompt",
     "build_test_planner_prompt",
 ]

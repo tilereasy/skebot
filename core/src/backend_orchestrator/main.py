@@ -3,11 +3,13 @@ from fastapi import HTTPException
 from skebot_core.app_factory import create_app
 from skebot_core.artifact_store import SQLiteArtifactStore
 from skebot_core.clarification_workflow import ClarificationAnswerSubmission, ClarificationWorkflow
+from skebot_core.coder import Coder
 from skebot_core.contract_builder import ContractBuilder
 from skebot_core.contract_reviewer import ContractReviewer
 from skebot_core.llm_adapter import OllamaLLMAdapter
 from skebot_core.schemas import TaskEnvelope
 from skebot_core.test_planner import TestPlanner
+from skebot_core.test_plan_reviewer import TestPlanReviewer
 
 
 app = create_app("backend-orchestrator")
@@ -17,11 +19,19 @@ app.state.contract_builder = ContractBuilder(
     llm_adapter=app.state.llm_adapter,
     artifact_store=app.state.artifact_store,
 )
+app.state.coder = Coder(
+    llm_adapter=app.state.llm_adapter,
+    artifact_store=app.state.artifact_store,
+)
 app.state.contract_reviewer = ContractReviewer(
     llm_adapter=app.state.llm_adapter,
     artifact_store=app.state.artifact_store,
 )
 app.state.test_planner = TestPlanner(
+    llm_adapter=app.state.llm_adapter,
+    artifact_store=app.state.artifact_store,
+)
+app.state.test_plan_reviewer = TestPlanReviewer(
     llm_adapter=app.state.llm_adapter,
     artifact_store=app.state.artifact_store,
 )
