@@ -1,5 +1,27 @@
 """Shared backend platform helpers."""
 
+from skebot_core.artifact_store import (
+    ArtifactStoreConfig,
+    ArtifactStoreError,
+    ArtifactStoreNotFoundError,
+    JobHistory,
+    SQLiteArtifactStore,
+    StoredArtifact,
+    StoredEvent,
+    StoredExecutionRun,
+    StoredJob,
+    StoredRetrievalHit,
+    StoredSession,
+)
+from skebot_core.llm_adapter import (
+    GenerationSettings,
+    LLMAdapter,
+    LLMAdapterError,
+    LLMJSONValidationError,
+    LLMRequestError,
+    OllamaAdapterConfig,
+    OllamaLLMAdapter,
+)
 from skebot_core.schemas import (
     ARTIFACT_EXAMPLES,
     AgentEvent,
@@ -40,6 +62,9 @@ from skebot_core.schemas import (
 )
 
 __all__ = [
+    "ArtifactStoreConfig",
+    "ArtifactStoreError",
+    "ArtifactStoreNotFoundError",
     "ARTIFACT_EXAMPLES",
     "AgentEvent",
     "AgentEventStatus",
@@ -59,14 +84,29 @@ __all__ = [
     "GeneratedTestFile",
     "GeneratedTestFileKind",
     "GeneratedTestSuite",
+    "GenerationSettings",
     "InterfaceSummary",
+    "JobHistory",
+    "LLMAdapter",
+    "LLMAdapterError",
+    "LLMJSONValidationError",
+    "LLMRequestError",
+    "OllamaAdapterConfig",
+    "OllamaLLMAdapter",
     "Priority",
     "RepairBrief",
     "ReviewArtifactType",
     "ReviewDecision",
     "ReviewDecisionType",
     "RootCause",
+    "SQLiteArtifactStore",
     "RuntimeErrorEntry",
+    "StoredArtifact",
+    "StoredEvent",
+    "StoredExecutionRun",
+    "StoredJob",
+    "StoredRetrievalHit",
+    "StoredSession",
     "TaskContext",
     "TaskContextFile",
     "TaskEnvelope",

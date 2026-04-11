@@ -12,6 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN useradd --create-home --shell /bin/bash skebot
 
 COPY src ./src
+RUN mkdir -p /app/data && chown -R skebot:skebot /app
 
 USER skebot
 

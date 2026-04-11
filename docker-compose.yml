@@ -2,6 +2,7 @@ x-core-service: &core-service
   build:
     context: ./core
   environment:
+    ARTIFACT_STORE_PATH: ${SKEBOT_ARTIFACT_STORE_PATH:-/app/data/skebot_artifact_store.sqlite3}
     LLM_SERVER_URL: ${SKEBOT_LLM_SERVER_URL:-http://host.docker.internal:11434}
     OLLAMA_URL: ${SKEBOT_OLLAMA_URL:-http://host.docker.internal:11434}
     OLLAMA_MODEL: ${SKEBOT_OLLAMA_MODEL:-qwen2.5-coder:3b}
@@ -9,6 +10,8 @@ x-core-service: &core-service
     OLLAMA_NUM_PREDICT: ${SKEBOT_OLLAMA_NUM_PREDICT:-256}
     OLLAMA_NUM_BATCH: ${SKEBOT_OLLAMA_NUM_BATCH:-1}
     OLLAMA_NUM_PARALLEL: ${SKEBOT_OLLAMA_NUM_PARALLEL:-1}
+  volumes:
+    - skebot-core-data:/app/data
   extra_hosts:
     - "host.docker.internal:host-gateway"
 
@@ -43,3 +46,6 @@ services:
       - "host.docker.internal:host-gateway"
     depends_on:
       - backend-orchestrator
+
+volumes:
+  skebot-core-data:
