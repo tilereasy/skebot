@@ -49,6 +49,13 @@ from skebot_core.prompts import (
     build_contract_reviewer_prompt,
     build_json_generation_prompt,
     build_json_repair_prompt,
+    build_test_planner_prompt,
+)
+from skebot_core.test_planner import (
+    DraftPlanCase,
+    TestPlanDraft,
+    TestPlanner,
+    TestPlannerConfig,
 )
 from skebot_core.schemas import (
     ARTIFACT_EXAMPLES,
@@ -117,6 +124,7 @@ __all__ = [
     "ContractOutput",
     "CoverageSummary",
     "DraftInput",
+    "DraftPlanCase",
     "DraftOutput",
     "ExecutionResult",
     "ExecutionStatus",
@@ -141,6 +149,7 @@ __all__ = [
     "build_contract_reviewer_prompt",
     "build_json_generation_prompt",
     "build_json_repair_prompt",
+    "build_test_planner_prompt",
     "ContractReviewDraft",
     "ContractReviewer",
     "ContractReviewerConfig",
@@ -163,6 +172,9 @@ __all__ = [
     "TaskContextFile",
     "TaskEnvelope",
     "TaskMode",
+    "TestPlanDraft",
+    "TestPlanner",
+    "TestPlannerConfig",
     "TestCaseKind",
     "TestPlan",
     "TestPlanCase",

@@ -7,6 +7,7 @@ from skebot_core.contract_builder import ContractBuilder
 from skebot_core.contract_reviewer import ContractReviewer
 from skebot_core.llm_adapter import OllamaLLMAdapter
 from skebot_core.schemas import TaskEnvelope
+from skebot_core.test_planner import TestPlanner
 
 
 app = create_app("backend-orchestrator")
@@ -17,6 +18,10 @@ app.state.contract_builder = ContractBuilder(
     artifact_store=app.state.artifact_store,
 )
 app.state.contract_reviewer = ContractReviewer(
+    llm_adapter=app.state.llm_adapter,
+    artifact_store=app.state.artifact_store,
+)
+app.state.test_planner = TestPlanner(
     llm_adapter=app.state.llm_adapter,
     artifact_store=app.state.artifact_store,
 )

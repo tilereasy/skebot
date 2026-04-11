@@ -153,6 +153,27 @@ Contract:
 """.strip()
 
 
+def build_test_planner_prompt(*, contract: Contract) -> str:
+    contract_json = json.dumps(contract.model_dump(mode="json"), ensure_ascii=False, indent=2)
+
+    return f"""
+Ты Test Planner. Твоя задача: по контракту составить структурированный black-box TestPlan.
+Верни только JSON, который соответствует целевой схеме.
+
+Обязательные правила:
+- обязательно создай минимум один happy path;
+- для каждого пункта из contract.edge_cases должен быть минимум один test case;
+- если контракт подразумевает ошибки типов, отсутствие полей, nil или empty handling, добавь negative/edge cases;
+- для каждого case укажи machine-readable oracle_type;
+- input_setup должен быть исполнимым JSON-объектом;
+- expected_observable должен быть проверяемым машинно;
+- учитывай format output, compatibility с existing code и idempotency, если это следует из контракта.
+
+Contract:
+{contract_json}
+""".strip()
+
+
 __all__ = [
     "CODE_PROMPT_PREFIX",
     "JSON_PROMPT_PREFIX",
@@ -162,4 +183,5 @@ __all__ = [
     "build_contract_reviewer_prompt",
     "build_json_generation_prompt",
     "build_json_repair_prompt",
+    "build_test_planner_prompt",
 ]
