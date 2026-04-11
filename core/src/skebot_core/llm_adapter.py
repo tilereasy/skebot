@@ -12,33 +12,18 @@ from urllib import error, request
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError
 
+from skebot_core.prompts import (
+    build_code_generation_prompt,
+    build_json_generation_prompt,
+    build_json_repair_prompt,
+)
+
 
 logger = logging.getLogger(__name__)
 
 JsonResultT = TypeVar("JsonResultT")
 
 CODE_BLOCK_RE = re.compile(r"```[a-zA-Z0-9_-]*\s*(.*?)```", re.DOTALL)
-
-JSON_PROMPT_PREFIX = (
-    "Return exactly one valid JSON value that matches the provided schema. "
-    "Do not include markdown fences, explanations, or comments."
-)
-
-JSON_REPAIR_PROMPT_TEMPLATE = (
-    "The previous response was invalid. Return exactly one valid JSON value that matches the schema.\n"
-    "Validation error:\n"
-    "{error}\n\n"
-    "JSON schema:\n"
-    "{schema}\n\n"
-    "Original task:\n"
-    "{task}\n\n"
-    "Previous invalid response:\n"
-    "{response}"
-)
-
-CODE_PROMPT_PREFIX = (
-    "Return only executable code. Do not add markdown fences, explanations, or prose."
-)
 
 
 class LLMAdapterError(RuntimeError):
@@ -166,11 +151,11 @@ class OllamaLLMAdapter:
         for attempt in range(1, total_attempts + 1):
             current_prompt = base_prompt
             if attempt > 1:
-                current_prompt = JSON_REPAIR_PROMPT_TEMPLATE.format(
+                current_prompt = build_json_repair_prompt(
                     error=str(last_error),
-                    schema=schema_json,
-                    task=prompt,
-                    response=previous_response,
+                    schema_json=schema_json,
+                    task_prompt=prompt,
+                    invalid_response=previous_response,
                 )
 
             try:
@@ -311,14 +296,10 @@ class OllamaLLMAdapter:
         return options
 
     def _build_json_prompt(self, prompt: str, schema_json: str) -> str:
-        return (
-            f"{JSON_PROMPT_PREFIX}\n\n"
-            f"JSON schema:\n{schema_json}\n\n"
-            f"Task:\n{prompt.strip()}"
-        )
+        return build_json_generation_prompt(prompt, schema_json)
 
     def _build_code_prompt(self, prompt: str) -> str:
-        return f"{CODE_PROMPT_PREFIX}\n\nTask:\n{prompt.strip()}"
+        return build_code_generation_prompt(prompt)
 
     def _parse_json_response(self, response_text: str) -> Any:
         last_error: JSONDecodeError | ValueError | None = None
