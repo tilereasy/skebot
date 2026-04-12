@@ -510,7 +510,7 @@ class Contract(SchemaModel):
     version: PositiveInt
     goal: NonEmptyString
     expected_behavior: list[NonEmptyString] = Field(min_length=1)
-    inputs: list[ContractInput] = Field(min_length=1)
+    inputs: list[ContractInput] = Field(default_factory=list)
     outputs: list[ContractOutput] = Field(min_length=1)
     constraints: list[NonEmptyString] = Field(default_factory=list)
     edge_cases: list[NonEmptyString] = Field(default_factory=list)
@@ -526,6 +526,8 @@ class Contract(SchemaModel):
             raise ValueError(
                 "incomplete_task requires missing_information or clarification_questions"
             )
+        if not self.incomplete_task and not self.inputs:
+            raise ValueError("complete contract requires at least one input")
         if has_gaps and not self.incomplete_task:
             raise ValueError(
                 "missing_information and clarification_questions require incomplete_task=True"

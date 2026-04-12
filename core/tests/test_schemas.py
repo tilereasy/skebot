@@ -54,6 +54,24 @@ class ContractValidationTest(unittest.TestCase):
         with self.assertRaises(ValidationError):
             Contract.model_validate(payload)
 
+    def test_incomplete_contract_allows_empty_inputs(self) -> None:
+        payload = copy.deepcopy(CONTRACT_EXAMPLE)
+        payload["inputs"] = []
+        payload["incomplete_task"] = True
+        payload["missing_information"] = ["Нужен входной источник данных."]
+        payload["clarification_questions"] = ["Откуда брать входные данные?"]
+
+        contract = Contract.model_validate(payload)
+
+        self.assertEqual(contract.inputs, [])
+
+    def test_complete_contract_still_requires_inputs(self) -> None:
+        payload = copy.deepcopy(CONTRACT_EXAMPLE)
+        payload["inputs"] = []
+
+        with self.assertRaises(ValidationError):
+            Contract.model_validate(payload)
+
 
 class ReviewDecisionValidationTest(unittest.TestCase):
     def test_clarify_user_requires_questions(self) -> None:
