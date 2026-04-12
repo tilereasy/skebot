@@ -443,7 +443,7 @@ function escHtml(s) {
 }
 
 /* ── CONFIG ── */
-const API_BASE = window.location.origin; /* http://localhost:PORT */
+const API_BASE = "http://localhost:8000"; /* http://localhost:PORT */
 let abortController = null;
 
 /* ── CHAT ── */

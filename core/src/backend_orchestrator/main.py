@@ -1,8 +1,8 @@
 from uuid import UUID
-
+from .chat_router import router as chat_router
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt
-
+from lua_pipeline.router import router as lua_router
 from skebot_core.app_factory import create_app
 from skebot_core.artifact_store import ArtifactStoreNotFoundError, SQLiteArtifactStore
 from skebot_core.clarification_workflow import ClarificationAnswerSubmission, ClarificationWorkflow
@@ -10,6 +10,8 @@ from skebot_core.coder import Coder
 from skebot_core.contract_builder import ContractBuilder
 from skebot_core.contract_reviewer import ContractReviewer
 from skebot_core.executor_client import ExecutorHTTPClient
+from fastapi.middleware.cors import CORSMiddleware
+
 from skebot_core.llm_adapter import OllamaLLMAdapter
 from skebot_core.orchestrator import OrchestrationResult, PipelineOrchestrator
 from skebot_core.schemas import (
@@ -42,6 +44,14 @@ class GenerateResponse(PipelineRunResponse):
 
 
 app = create_app("backend-orchestrator")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.include_router(chat_router)
 app.state.artifact_store = SQLiteArtifactStore.from_env()
 app.state.llm_adapter = OllamaLLMAdapter.from_env()
 app.state.contract_builder = ContractBuilder(

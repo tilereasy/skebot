@@ -68,7 +68,9 @@ class SnippetOut(BaseModel):
     score: float
 
 
+
 # ── Endpoints ─────────────────────────────────────────
+
 
 @router.get("/health")
 async def lua_health():

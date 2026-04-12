@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-
+import os
 
 @dataclass
 class ValidationResult:
@@ -19,9 +19,9 @@ class ValidationResult:
 
 
 class LuaValidator:
-    def __init__(self, luac: str = "luac", luacheck: str = "luacheck"):
-        self.luac = luac
-        self.luacheck = luacheck
+    def __init__(self, luac: str | None = None, luacheck: str | None = None):
+        self.luac = luac or os.getenv("EXECUTOR_LUAC_BINARY", "luac5.5")
+        self.luacheck = luacheck or os.getenv("EXECUTOR_LUACHECK_BINARY", "luacheck")
 
     def validate(self, code: str) -> ValidationResult:
         result = self._check_syntax(code)

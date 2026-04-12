@@ -351,9 +351,13 @@ class ExecutorService:
         memory_limit_mb: int,
     ) -> CommandOutcome:
         try:
+            env = os.environ.copy()
+            env["LUA_PATH"] = "/core/src/lua_library/snippets/?.lua;/app/src/lua_library/snippets/?/?.lua;;"
+
             completed = subprocess.run(
                 command,
                 cwd=cwd,
+                env=env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -696,6 +700,7 @@ class ExecutorService:
 
 def _positive_int_from_env(name: str, default: int) -> int:
     raw = os.getenv(name)
+
     if raw is None:
         return default
     try:

@@ -3,8 +3,8 @@ x-core-service: &core-service
     context: ./core
   environment:
     ARTIFACT_STORE_PATH: ${SKEBOT_ARTIFACT_STORE_PATH:-/app/data/skebot_artifact_store.sqlite3}
-    LLM_SERVER_URL: ${SKEBOT_LLM_SERVER_URL:-http://localhost:11434}
-    OLLAMA_URL: ${SKEBOT_OLLAMA_URL:-http://localhost:11434}
+    LLM_SERVER_URL: http://host.docker.internal:11434
+    OLLAMA_URL: http://host.docker.internal:11434
     OLLAMA_MODEL: ${SKEBOT_OLLAMA_MODEL:-qwen2.5-coder:3b}
     OLLAMA_NUM_CTX: ${SKEBOT_OLLAMA_NUM_CTX:-4096}
     OLLAMA_NUM_PREDICT: ${SKEBOT_OLLAMA_NUM_PREDICT:-256}
@@ -38,6 +38,8 @@ services:
     build:
       context: ./frontend
     image: skebot-frontend:dev
+    ports:
+      - "3000:3000"
     environment:
       LLM_SERVER_URL: ${SKEBOT_LLM_SERVER_URL:-http://localhost:11434}
       OLLAMA_URL: ${SKEBOT_OLLAMA_URL:-http://localhost:11434}
