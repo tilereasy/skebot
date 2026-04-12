@@ -63,6 +63,31 @@ TIME_MARKERS = ("timestamp", "unix", "utc", "iso", "date", "time", "createdat", 
 FILTER_MARKERS = ("filter", "active", "оставь", "отфильтр", "только")
 TRANSFORM_MARKERS = ("transform", "convert", "map", "преобраз", "сформир", "разверни", "domain", "домен")
 STATE_MARKERS = ("state", "counter", "increment", "увелич", "обнови", "состояни")
+FIELD_PROJECTION_MARKERS = ("очист", "оставь", "сохрани", "убери", "удали", "keep", "preserve", "remove", "only", "clean")
+FIELD_SELECTION_MARKERS = (
+    "переменная",
+    "переменные",
+    "переменных",
+    "поле",
+    "поля",
+    "полей",
+    "field",
+    "fields",
+    "key",
+    "keys",
+    "ключ",
+    "ключи",
+    "ключей",
+)
+FIELD_LIST_CONTEXT_RE = re.compile(
+    r"\b(?:переменная|переменные|переменных|поле|поля|полей|field|fields|key|keys|ключ|ключи|ключей)\b(?:\s+|:)\s*([A-Za-zА-Яа-яЁё0-9_,\-\s]+)",
+    re.IGNORECASE,
+)
+FIELD_SELECTION_RE = re.compile(
+    r"\b(?:переменная|переменные|переменных|поле|поля|полей|field|fields|key|keys|ключ|ключи|ключей)\b",
+    re.IGNORECASE,
+)
+IDENTIFIER_RE = re.compile(r"[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*")
 
 
 @dataclass(slots=True)
@@ -354,6 +379,7 @@ class ContractReviewer:
         inventory_paths = {item.path for item in inventory}
         contract_text = json.dumps(contract.model_dump(mode="json"), ensure_ascii=False).casefold()
         prompt_lc = self._task_text(task).casefold()
+        task_type = self._task_type(contract)
 
         if contract.task_id != task.task_id:
             signals.hallucinated_requirements.append("Контракт привязан к другому task_id и не соответствует исходной задаче.")
@@ -425,6 +451,64 @@ class ContractReviewer:
             )
             signals.reason_codes.append("missing_constraints")
 
+        if task_type == "time_conversion":
+            if not self._has_constraint_prefix(contract, "time_source_format:"):
+                signals.missing_requirements.append(
+                    "Для time_conversion в constraints должен быть указан time_source_format."
+                )
+                signals.reason_codes.append("missing_time_source_format")
+            if not self._has_constraint_prefix(contract, "time_target_format:"):
+                signals.missing_requirements.append(
+                    "Для time_conversion в constraints должен быть указан time_target_format."
+                )
+                signals.reason_codes.append("missing_time_target_format")
+            if len(contract.inputs) > 1 and not self._has_constraint(contract, "time_composition:compose_from_parts"):
+                signals.weakened_requirements.append(
+                    "Для time_conversion с несколькими inputs должен быть указан time_composition:compose_from_parts."
+                )
+                signals.reason_codes.append("missing_time_composition")
+            if self._requires_composed_time_inputs(task, inventory):
+                if len(contract.inputs) < 2:
+                    signals.missing_requirements.append(
+                        "Для time_conversion из date/time parts в контракте должны быть оба input path."
+                    )
+                    signals.reason_codes.append("missing_time_part_input")
+                if not self._has_constraint(contract, "time_composition:compose_from_parts"):
+                    signals.missing_requirements.append(
+                        "Для time_conversion из date/time parts в constraints должен быть time_composition:compose_from_parts."
+                    )
+                    signals.reason_codes.append("missing_time_composition")
+                if not self._has_constraint(contract, "time_source_format:date_plus_time_parts"):
+                    signals.missing_requirements.append(
+                        "Для time_conversion из date/time parts должен быть указан time_source_format:date_plus_time_parts."
+                    )
+                    signals.reason_codes.append("missing_date_plus_time_source_format")
+
+        if task_type == "structure_transformation":
+            if self._looks_like_array_normalization_request(prompt_lc, inventory):
+                expected_normalize_field = self._infer_normalize_field(task, contract)
+                actual_normalize_field = self._constraint_value(contract, "normalize_field:")
+                if not self._has_constraint_prefix(contract, "normalize_field:"):
+                    signals.missing_requirements.append(
+                        "Для structure_transformation в контракте должен быть зафиксирован normalize_field."
+                    )
+                    signals.reason_codes.append("missing_normalize_field")
+                elif expected_normalize_field and actual_normalize_field and actual_normalize_field.casefold() != expected_normalize_field.casefold():
+                    signals.missing_requirements.append(
+                        f"В контракте normalize_field должен указывать на {expected_normalize_field!r}, а не на {actual_normalize_field!r}."
+                    )
+                    signals.reason_codes.append("wrong_normalize_field")
+                if not self._has_constraint_prefix(contract, "normalization_rule:"):
+                    signals.missing_requirements.append(
+                        "Для structure_transformation в контракте должно быть machine-readable правило нормализации."
+                    )
+                    signals.reason_codes.append("missing_normalization_rule")
+                if not self._has_constraint_prefix(contract, "mutation_mode:"):
+                    signals.weakened_requirements.append(
+                        "Для structure_transformation должен быть указан mutation_mode."
+                    )
+                    signals.reason_codes.append("missing_mutation_mode")
+
         if not self._behavior_is_specific(contract):
             signals.weakened_requirements.append(
                 "Ожидаемое поведение сформулировано слишком расплывчато и недостаточно для следующих ролей."
@@ -455,6 +539,28 @@ class ContractReviewer:
             signals.missing_requirements.append("В контракте потеряно требование фильтрации.")
             signals.reason_codes.append("missing_filtering_requirement")
 
+        if self._looks_like_field_projection_request(prompt_lc, inventory):
+            prompt_fields = self._extract_prompt_identifiers(task.user_prompt)
+            contract_fields = self._selection_fields(contract)
+            if not self._has_constraint(contract, "task_type:field_projection"):
+                signals.missing_requirements.append(
+                    "В контракте потеряно требование структурной очистки с сохранением только выбранных полей."
+                )
+                signals.reason_codes.append("missing_field_projection_requirement")
+            if not contract_fields:
+                signals.missing_requirements.append(
+                    "В constraints не зафиксирован список полей, которые нужно сохранить в результате."
+                )
+                signals.reason_codes.append("missing_selection_fields")
+            elif any(
+                field.casefold() not in {item.casefold() for item in contract_fields}
+                for field in prompt_fields
+            ):
+                signals.weakened_requirements.append(
+                    "В контракте не перечислены все поля, которые нужно сохранить при структурной очистке."
+                )
+                signals.reason_codes.append("incomplete_selection_fields")
+
         if any(marker in prompt_lc for marker in ("domain", "домен")) and not any(
             marker in contract_text for marker in ("domain", "домен")
         ):
@@ -484,6 +590,35 @@ class ContractReviewer:
                     "Для задачи на дополнение кода контракт должен ссылаться на context.existing_code."
                 )
                 signals.reason_codes.append("missing_existing_code_input")
+            else:
+                existing_keys = self._existing_code_output_keys(task)
+                contract_output_names = {item.name for item in contract.outputs}
+                inferred_new_key = self._infer_extension_output_key(task.user_prompt, existing_keys)
+                if not self._has_constraint(contract, "extension_source:existing_code"):
+                    signals.missing_requirements.append(
+                        "В code_extension контракте должен быть extension_source:existing_code."
+                    )
+                    signals.reason_codes.append("missing_extension_source")
+                if not self._has_constraint(contract, "preserve_existing_interface:true"):
+                    signals.weakened_requirements.append(
+                        "В code_extension контракте должен быть preserve_existing_interface:true."
+                    )
+                    signals.reason_codes.append("missing_preserve_existing_interface")
+                if not self._has_constraint_prefix(contract, "extension_mode:"):
+                    signals.weakened_requirements.append(
+                        "В code_extension контракте должен быть указан extension_mode."
+                    )
+                    signals.reason_codes.append("missing_extension_mode")
+                if existing_keys and not set(existing_keys).issubset(contract_output_names):
+                    signals.missing_requirements.append(
+                        "В code_extension контракте потеряны существующие output keys из existing_code."
+                    )
+                    signals.reason_codes.append("missing_existing_output_keys")
+                if inferred_new_key is not None and inferred_new_key not in contract_output_names:
+                    signals.missing_requirements.append(
+                        f"В code_extension контракте отсутствует новый output key {inferred_new_key!r}."
+                    )
+                    signals.reason_codes.append("missing_extension_output")
 
         if self._looks_like_ambiguous_time_request(prompt_lc):
             signals.clarification_questions.append(
@@ -721,11 +856,220 @@ class ContractReviewer:
             return False
         return "iso" not in prompt_lc and "unix" not in prompt_lc and "timestamp" not in prompt_lc and "8601" not in prompt_lc
 
+    def _looks_like_field_projection_request(
+        self,
+        prompt_lc: str,
+        inventory: list[RuntimePathDescriptor],
+    ) -> bool:
+        if not any(marker in prompt_lc for marker in FIELD_PROJECTION_MARKERS):
+            return False
+        if FIELD_SELECTION_RE.search(prompt_lc) is None:
+            return False
+        if not any(item.type_name in {"object", "array<object>"} for item in inventory):
+            return False
+        return len(self._extract_prompt_identifiers(prompt_lc)) >= 2
+
+    def _extract_prompt_identifiers(self, task_text: str) -> list[str]:
+        segments = [match.group(1) for match in FIELD_LIST_CONTEXT_RE.finditer(task_text)]
+        if not segments:
+            segments = [task_text]
+        result: list[str] = []
+        seen: set[str] = set()
+        for segment in segments:
+            for candidate in IDENTIFIER_RE.findall(segment):
+                lowered = candidate.casefold()
+                if lowered in VAGUE_TERMS or len(candidate) <= 1:
+                    continue
+                if lowered in {"wf", "vars", "state", "initvariables", "context"}:
+                    continue
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                result.append(candidate)
+        return result
+
+    def _selection_fields(self, contract: Contract) -> list[str]:
+        for constraint in contract.constraints:
+            if constraint.startswith("selection_fields:"):
+                return [item for item in constraint.split(":", 1)[1].split("|") if item]
+        return []
+
+    def _task_type(self, contract: Contract) -> str:
+        for constraint in contract.constraints:
+            if constraint.startswith("task_type:"):
+                return constraint.split(":", 1)[1]
+        return "general_lowcode_task"
+
     def _has_constraint(self, contract: Contract, expected_value: str) -> bool:
         return expected_value in contract.constraints
 
     def _has_constraint_prefix(self, contract: Contract, prefix: str) -> bool:
         return any(item.startswith(prefix) for item in contract.constraints)
+
+    def _existing_code_output_keys(self, task: TaskEnvelope) -> list[str]:
+        existing_code = task.context.existing_code
+        if not existing_code:
+            return []
+        try:
+            payload = json.loads(existing_code)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(payload, dict):
+            return []
+        return [str(key) for key in payload.keys()]
+
+    def _infer_extension_output_key(self, task_text: str, existing_keys: list[str]) -> str | None:
+        prompt_lc = task_text.casefold()
+        if not any(marker in prompt_lc for marker in ("добав", "допол", "extend", "add", "augment")):
+            return None
+        existing_lookup = {item.casefold() for item in existing_keys}
+        semantic_key = self._semantic_extension_output_key(task_text)
+        if semantic_key is not None and semantic_key.casefold() not in existing_lookup:
+            return semantic_key
+        for candidate in self._extract_prompt_identifiers(task_text):
+            normalized = self._to_camel_case(candidate)
+            if normalized.casefold() in existing_lookup or self._is_vague(candidate):
+                continue
+            return normalized
+        return None
+
+    def _looks_like_array_normalization_request(
+        self,
+        prompt_lc: str,
+        inventory: list[RuntimePathDescriptor],
+    ) -> bool:
+        if not any(marker in prompt_lc for marker in ("массив", "array", "arrays", "преобраз", "нормализ", "always")):
+            return False
+        if "items" not in prompt_lc and not any("items" in descriptor.tokens for descriptor in inventory):
+            return False
+        return any(descriptor.type_name in {"object", "array<object>"} for descriptor in inventory)
+
+    def _requires_composed_time_inputs(
+        self,
+        task: TaskEnvelope,
+        inventory: list[RuntimePathDescriptor],
+    ) -> bool:
+        prompt_lc = self._task_text(task).casefold()
+        explicit_parts = "yyyymmdd" in prompt_lc and "hhmmss" in prompt_lc
+        mentions_date_and_time = (
+            any(marker in prompt_lc for marker in ("date", "datum", "дата", "дат"))
+            and any(marker in prompt_lc for marker in ("time", "время", "врем"))
+        )
+        if not explicit_parts and not mentions_date_and_time:
+            return False
+        return self._best_time_part_pair(inventory) is not None
+
+    def _best_time_part_pair(
+        self,
+        inventory: list[RuntimePathDescriptor],
+    ) -> tuple[RuntimePathDescriptor, RuntimePathDescriptor] | None:
+        indexed = list(enumerate(inventory))
+        date_candidates = [(index, descriptor) for index, descriptor in indexed if self._looks_like_date_part(descriptor)]
+        time_candidates = [(index, descriptor) for index, descriptor in indexed if self._looks_like_time_part(descriptor)]
+        if not date_candidates or not time_candidates:
+            return None
+
+        best_pair: tuple[int, RuntimePathDescriptor, RuntimePathDescriptor] | None = None
+        for date_index, date_descriptor in date_candidates:
+            for time_index, time_descriptor in time_candidates:
+                if date_descriptor.path == time_descriptor.path:
+                    continue
+                same_parent = int(self._parent_path(date_descriptor.path) == self._parent_path(time_descriptor.path))
+                score = same_parent * 1000 - (date_index + time_index)
+                if best_pair is None or score > best_pair[0]:
+                    best_pair = (score, date_descriptor, time_descriptor)
+        if best_pair is None:
+            return None
+        return best_pair[1], best_pair[2]
+
+    def _looks_like_date_part(self, descriptor: RuntimePathDescriptor) -> bool:
+        return descriptor.type_name == "string" and bool({"date", "datum"} & descriptor.tokens)
+
+    def _looks_like_time_part(self, descriptor: RuntimePathDescriptor) -> bool:
+        return descriptor.type_name == "string" and "time" in descriptor.tokens and "timestamp" not in descriptor.tokens
+
+    def _parent_path(self, path: str) -> str:
+        return path.rsplit(".", 1)[0] if "." in path else path
+
+    def _infer_normalize_field(
+        self,
+        task: TaskEnvelope,
+        contract: Contract,
+    ) -> str | None:
+        prompt_identifiers = self._extract_prompt_identifiers(task.user_prompt)
+        prompt_tokens = set(self._tokenize(task.user_prompt))
+        runtime_payload = task.context.runtime_payload or {}
+        nested_candidate_values: list[str] = []
+        object_candidate_values: list[str] = []
+        for input_item in contract.inputs:
+            value = self._get_path(runtime_payload, input_item.path)
+            if isinstance(value, list) and value and isinstance(value[0], dict):
+                nested_candidate_values.extend(str(key) for key in value[0].keys())
+            elif isinstance(value, dict):
+                object_candidate_values.extend(str(key) for key in value.keys())
+
+        nested_match = self._match_prompt_field_candidate(prompt_identifiers, prompt_tokens, nested_candidate_values)
+        if nested_match is not None:
+            return nested_match
+        object_match = self._match_prompt_field_candidate(prompt_identifiers, prompt_tokens, object_candidate_values)
+        if object_match is not None:
+            return object_match
+        nested_lookup = {value.casefold(): value for value in nested_candidate_values}
+        if "items" in nested_lookup:
+            return nested_lookup["items"]
+        return None
+
+    def _match_prompt_field_candidate(
+        self,
+        prompt_identifiers: list[str],
+        prompt_tokens: set[str],
+        candidate_values: list[str],
+    ) -> str | None:
+        if not candidate_values:
+            return None
+        candidate_lookup = {value.casefold(): value for value in candidate_values}
+        for identifier in prompt_identifiers:
+            actual = candidate_lookup.get(identifier.casefold())
+            if actual is not None:
+                return actual
+        for candidate in candidate_values:
+            candidate_tokens = set(self._tokenize(candidate))
+            if candidate_tokens and candidate_tokens.issubset(prompt_tokens):
+                return candidate
+        return None
+
+    def _constraint_value(self, contract: Contract, prefix: str) -> str | None:
+        for constraint in contract.constraints:
+            if constraint.startswith(prefix):
+                return constraint.split(":", 1)[1]
+        return None
+
+    def _semantic_extension_output_key(self, task_text: str) -> str | None:
+        tokens = self._tokenize(task_text)
+        if self._contains_token_stem(tokens, "squar", "квадрат"):
+            return "squared"
+        if self._contains_token_stem(tokens, "double", "удво"):
+            return "doubled"
+        if self._contains_token_stem(tokens, "count", "колич"):
+            return "count"
+        if self._contains_token_stem(tokens, "unix", "timestamp", "таймстамп"):
+            return "unixTimestamp"
+        if self._contains_token_stem(tokens, "iso", "8601"):
+            return "isoTime"
+        if self._contains_token_stem(tokens, "domain", "домен"):
+            return "domain"
+        return None
+
+    def _contains_token_stem(self, tokens: list[str], *stems: str) -> bool:
+        return any(any(token.startswith(stem) for stem in stems) for token in tokens)
+
+    def _get_path(self, payload: dict[str, Any], path: str) -> Any:
+        current: Any = payload
+        for part in path.split("."):
+            if not isinstance(current, dict) or part not in current:
+                return None
+            current = current[part]
+        return current
 
     def _infer_type_name(self, value: Any) -> str:
         if value is None:
@@ -775,6 +1119,16 @@ class ContractReviewer:
     def _is_vague(self, value: str) -> bool:
         tokens = set(self._tokenize(value))
         return bool(tokens) and tokens.issubset(VAGUE_TERMS)
+
+    def _to_pascal_case(self, text: str) -> str:
+        tokens = [token for token in self._tokenize(text) if token]
+        if not tokens:
+            return "Result"
+        return "".join(token[:1].upper() + token[1:] for token in tokens)
+
+    def _to_camel_case(self, text: str) -> str:
+        pascal = self._to_pascal_case(text)
+        return pascal[:1].lower() + pascal[1:] if pascal else "result"
 
     def _task_text(self, task: TaskEnvelope) -> str:
         answered_lines = [

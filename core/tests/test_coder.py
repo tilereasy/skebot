@@ -110,6 +110,48 @@ class CoderTest(unittest.TestCase):
         self.assertIn("lua{return", code_payload["lastEmail"])
         self.assertEqual(candidate.retrieval_refs, ["template:last-array-element"])
 
+    def test_fallback_generate_from_contract_builds_field_projection_code(self) -> None:
+        contract = make_contract(
+            goal="Очистить структуру из wf.vars.RESTbody.result, сохранив только поля ID, ENTITY_ID, CALL",
+            inputs=[
+                {
+                    "name": "restbodyResult",
+                    "path": "wf.vars.RESTbody.result",
+                    "source": "wf.vars.RESTbody",
+                    "type": "array<object>",
+                    "required": True,
+                }
+            ],
+            outputs=[
+                {
+                    "name": "restbodyResult",
+                    "format": "json_lua_binding",
+                    "value_type": "array<object>",
+                }
+            ],
+            constraints=[
+                "task_type:field_projection",
+                "selection_fields:ID|ENTITY_ID|CALL",
+                "projection_mode:allowlist",
+                "use_direct_data_access",
+                "no_jsonpath",
+                "wrap_lua_in_jsonstring",
+                "prefer_minimal_solution",
+                "respect_lowcode_runtime",
+                "json_output_key:restbodyResult",
+                "lua_shape:statement_block",
+                "lua_helpers:_utils.array.new",
+            ],
+        )
+        coder = Coder(FailingLLMAdapter())
+
+        candidate = coder.generate_from_contract(contract)
+        code_payload = json.loads(candidate.code)
+
+        self.assertIn("projected['ID']", code_payload["restbodyResult"])
+        self.assertIn("projected['ENTITY_ID']", code_payload["restbodyResult"])
+        self.assertIn("projected['CALL']", code_payload["restbodyResult"])
+
     def test_generate_from_contract_requires_edit_context_for_code_extension(self) -> None:
         contract = make_contract(
             constraints=[
@@ -135,6 +177,120 @@ class CoderTest(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             coder.generate_from_contract(contract)
+
+    def test_fallback_generate_from_contract_builds_time_conversion_from_parts(self) -> None:
+        contract = make_contract(
+            goal="Сконвертировать значения из wf.vars.json.IDOC.ZCDF_HEAD.DATUM и wf.vars.json.IDOC.ZCDF_HEAD.TIME и вернуть isoTime",
+            expected_behavior=[
+                "Считать datum из wf.vars.json.IDOC.ZCDF_HEAD.DATUM",
+                "Считать time из wf.vars.json.IDOC.ZCDF_HEAD.TIME",
+                "Вернуть сконвертированное время в ключе isoTime",
+            ],
+            inputs=[
+                {
+                    "name": "datum",
+                    "path": "wf.vars.json.IDOC.ZCDF_HEAD.DATUM",
+                    "source": "wf.vars.json.IDOC.ZCDF_HEAD",
+                    "type": "string",
+                    "required": True,
+                },
+                {
+                    "name": "time",
+                    "path": "wf.vars.json.IDOC.ZCDF_HEAD.TIME",
+                    "source": "wf.vars.json.IDOC.ZCDF_HEAD",
+                    "type": "string",
+                    "required": True,
+                },
+            ],
+            outputs=[{"name": "isoTime", "format": "json_lua_binding", "value_type": "string"}],
+            constraints=[
+                "task_type:time_conversion",
+                "time_target_format:iso",
+                "time_source_format:date_plus_time_parts",
+                "time_secondary_source_format:time_hhmmss",
+                "time_composition:compose_from_parts",
+                "use_direct_data_access",
+                "no_jsonpath",
+                "wrap_lua_in_jsonstring",
+                "prefer_minimal_solution",
+                "respect_lowcode_runtime",
+                "json_output_key:isoTime",
+                "lua_shape:statement_block",
+                "lua_helpers:none",
+            ],
+        )
+        coder = Coder(FailingLLMAdapter())
+
+        candidate = coder.generate_from_contract(contract)
+        code_payload = json.loads(candidate.code)
+
+        self.assertIn("local date_value = wf.vars.json.IDOC.ZCDF_HEAD.DATUM", code_payload["isoTime"])
+        self.assertIn("local time_value = wf.vars.json.IDOC.ZCDF_HEAD.TIME", code_payload["isoTime"])
+        self.assertIn("string.format('%s-%s-%sT%s:%s:%s.00000Z'", code_payload["isoTime"])
+
+    def test_fallback_generate_from_contract_adds_semantic_code_extension_binding(self) -> None:
+        contract = make_contract(
+            goal="Доработать existing_code, сохранив существующие bindings и добавив squared",
+            expected_behavior=[
+                "Сохранить существующие binding keys и вернуть расширенный binding map с ключами num, squared"
+            ],
+            inputs=[
+                {
+                    "name": "existingCode",
+                    "path": "context.existing_code",
+                    "source": "context",
+                    "type": "string",
+                    "required": True,
+                }
+            ],
+            outputs=[
+                {"name": "num", "format": "json_lua_binding", "value_type": "number"},
+                {"name": "squared", "format": "json_lua_binding", "value_type": "number"},
+            ],
+            constraints=[
+                "task_type:code_extension",
+                "extension_source:existing_code",
+                "preserve_existing_interface:true",
+                "extension_mode:add_derived_binding",
+                "existing_binding_keys:num",
+                "use_direct_data_access",
+                "no_jsonpath",
+                "wrap_lua_in_jsonstring",
+                "prefer_minimal_solution",
+                "respect_lowcode_runtime",
+                "json_output_key:num",
+                "lua_shape:return_expression",
+                "lua_helpers:none",
+                "preserve_existing_code_structure",
+            ],
+        )
+        coder = Coder(FailingLLMAdapter())
+        edit_context = CodeEditContext(
+            original_code='{"num":"lua{return tonumber(\'5\')}lua"}',
+            allowed_change_areas=["binding map"],
+        )
+
+        candidate = coder.generate_from_contract(contract, edit_context=edit_context)
+        code_payload = json.loads(candidate.code)
+
+        self.assertEqual(sorted(code_payload.keys()), ["num", "squared"])
+        self.assertIn("return value * value", code_payload["squared"])
+        self.assertNotIn("None", code_payload["squared"])
+
+    def test_invalid_python_sentinel_from_llm_falls_back_to_heuristic_code(self) -> None:
+        contract = make_contract()
+        adapter = RecordingLLMAdapter(
+            CodeCandidateDraft(
+                code='{"lastEmail":"lua{local value = None\\nif value == nil then return nil end\\nreturn value}lua"}'
+            )
+        )
+        coder = Coder(adapter)
+
+        candidate = coder.generate_from_contract(contract)
+        code_payload = json.loads(candidate.code)
+
+        self.assertNotIn("None", code_payload["lastEmail"])
+        self.assertIn("lua{return", code_payload["lastEmail"])
 
     def test_generate_from_repair_brief_uses_separate_prompt_and_persists_edit_context(self) -> None:
         tempdir = tempfile.TemporaryDirectory()
@@ -227,6 +383,24 @@ class CoderTest(unittest.TestCase):
         )
         self.assertNotIn("lua{return local", code_payload["lastEmail"])
 
+    def test_generate_from_repair_brief_marks_noop_repairs(self) -> None:
+        original_code = CODE_CANDIDATE_EXAMPLE["code"]
+        brief = make_repair_brief(contract_id=str(uuid4()))
+        adapter = RecordingLLMAdapter(CodeCandidateDraft(code=original_code))
+        coder = Coder(adapter)
+        edit_context = CodeEditContext(
+            original_code=original_code,
+            allowed_change_areas=["lua body for key lastEmail"],
+        )
+
+        candidate = coder.generate_from_repair_brief(
+            brief,
+            retrieval_hints=[],
+            edit_context=edit_context,
+        )
+
+        self.assertTrue(candidate.no_repair_applied)
+
     def test_fallback_generate_from_repair_brief_repairs_existing_code_shape(self) -> None:
         original_code = CODE_CANDIDATE_EXAMPLE["code"]
         brief = make_repair_brief()
@@ -247,6 +421,61 @@ class CoderTest(unittest.TestCase):
         self.assertEqual(list(code_payload.keys()), ["lastEmail"])
         self.assertIn("lua{", code_payload["lastEmail"])
         self.assertNotIn("lua{return local", code_payload["lastEmail"])
+
+    def test_repair_fallback_stays_syntax_safe_for_projection_tasks_without_llm(self) -> None:
+        original_code = '{"restbodyResult":"lua{return wf.vars.RESTbody.result}lua"}'
+        brief = make_repair_brief(
+            affected_output_keys=["restbodyResult"],
+            suggested_strategy="project_selected_fields",
+        )
+        contract = make_contract(
+            goal="Очистить структуру из wf.vars.RESTbody.result, сохранив только поля ID, ENTITY_ID, CALL",
+            inputs=[
+                {
+                    "name": "restbodyResult",
+                    "path": "wf.vars.RESTbody.result",
+                    "source": "wf.vars.RESTbody",
+                    "type": "array<object>",
+                    "required": True,
+                }
+            ],
+            outputs=[
+                {
+                    "name": "restbodyResult",
+                    "format": "json_lua_binding",
+                    "value_type": "array<object>",
+                }
+            ],
+            constraints=[
+                "task_type:field_projection",
+                "selection_fields:ID|ENTITY_ID|CALL",
+                "projection_mode:allowlist",
+                "use_direct_data_access",
+                "no_jsonpath",
+                "wrap_lua_in_jsonstring",
+                "prefer_minimal_solution",
+                "respect_lowcode_runtime",
+                "json_output_key:restbodyResult",
+                "lua_shape:statement_block",
+                "lua_helpers:_utils.array.new",
+            ],
+        )
+        coder = Coder(FailingLLMAdapter())
+        edit_context = CodeEditContext(
+            original_code=original_code,
+            allowed_change_areas=["lua body for key restbodyResult"],
+        )
+
+        candidate = coder.generate_from_repair_brief(
+            brief,
+            contract=contract,
+            retrieval_hints=[],
+            edit_context=edit_context,
+        )
+        code_payload = json.loads(candidate.code)
+
+        self.assertTrue(candidate.no_repair_applied)
+        self.assertEqual(code_payload["restbodyResult"], json.loads(original_code)["restbodyResult"])
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ from skebot_core.schemas import (
     Contract,
     ContractInput,
     ContractOutput,
+    RegenerationBrief,
     TaskEnvelope,
     TaskMode,
     WorkflowStage,
@@ -50,6 +51,16 @@ VAGUE_TERMS = {
     "поле",
     "поля",
     "контекст",
+    "key",
+    "keys",
+    "variable",
+    "variables",
+    "переменная",
+    "переменные",
+    "переменных",
+    "ключ",
+    "ключи",
+    "ключей",
 }
 
 BASE_ACCEPTANCE_CRITERIA = [
@@ -66,10 +77,51 @@ LOWCODE_BASE_CONSTRAINTS = [
     "respect_lowcode_runtime",
 ]
 
+FIELD_PROJECTION_MARKERS = (
+    "очист",
+    "оставь",
+    "сохрани",
+    "убери",
+    "удали",
+    "keep",
+    "preserve",
+    "remove",
+    "only",
+    "clean",
+)
+FIELD_SELECTION_MARKERS = (
+    "переменная",
+    "переменные",
+    "переменных",
+    "поле",
+    "поля",
+    "полей",
+    "field",
+    "fields",
+    "key",
+    "keys",
+    "ключ",
+    "ключи",
+    "ключей",
+)
+FIELD_LIST_CONTEXT_RE = re.compile(
+    r"\b(?:переменная|переменные|переменных|поле|поля|полей|field|fields|key|keys|ключ|ключи|ключей)\b(?:\s+|:)\s*([A-Za-zА-Яа-яЁё0-9_,\-\s]+)",
+    re.IGNORECASE,
+)
+FIELD_SELECTION_RE = re.compile(
+    r"\b(?:переменная|переменные|переменных|поле|поля|полей|field|fields|key|keys|ключ|ключи|ключей)\b",
+    re.IGNORECASE,
+)
+IDENTIFIER_RE = re.compile(r"[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*")
+
 TASK_TYPE_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
     (
         "code_extension",
         ("дополни", "добавь", "исправь", "patch", "modify", "extend", "existing code", "код"),
+    ),
+    (
+        "field_projection",
+        ("очист", "оставь", "сохрани", "убери", "удали", "keep", "preserve", "remove"),
     ),
     (
         "stateful_update",
@@ -191,12 +243,14 @@ class ContractBuilder:
         self,
         task: TaskEnvelope,
         *,
+        regeneration_brief: RegenerationBrief | None = None,
         job_id: UUID | str | None = None,
     ) -> Contract:
         inventory = self._build_inventory(task)
         task_text = self._task_text(task)
-        task_type = self._classify_task_type(task_text, task.context.existing_code, inventory)
-        prompt = self._build_prompt(task, inventory, task_type)
+        task_type_hint = self._classify_task_type(task_text, task.context.existing_code, inventory)
+        previous_contract = self._previous_contract_from_brief(job_id, regeneration_brief)
+        prompt = self._build_prompt(task, inventory, task_type_hint, regeneration_brief, previous_contract)
 
         try:
             draft = self._llm_adapter.generate_json(
@@ -210,9 +264,20 @@ class ContractBuilder:
             )
         except LLMAdapterError as exc:
             logger.warning("contract_builder_fallback task_id=%s error=%s", task.task_id, exc)
-            draft = self._heuristic_draft(task, inventory, task_text, task_type)
+            if previous_contract is not None:
+                draft = self._draft_from_contract(previous_contract)
+            else:
+                draft = self._heuristic_draft(task, inventory, task_text, task_type_hint)
 
-        contract = self._normalize_contract(task, draft, inventory, task_text, task_type, job_id)
+        contract = self._normalize_contract(
+            task,
+            draft,
+            inventory,
+            task_text,
+            task_type_hint,
+            regeneration_brief,
+            job_id,
+        )
 
         if self._artifact_store is not None and job_id is not None:
             self._artifact_store.save_artifact(job_id, self._config.artifact_type, contract, version=contract.version)
@@ -238,6 +303,8 @@ class ContractBuilder:
         task: TaskEnvelope,
         inventory: list[RuntimePathDescriptor],
         task_type: str,
+        regeneration_brief: RegenerationBrief | None,
+        previous_contract: Contract | None,
     ) -> str:
         return build_contract_builder_prompt(
             task=task,
@@ -247,6 +314,8 @@ class ContractBuilder:
                 for descriptor in inventory
                 if descriptor.path != "context.files"
             ],
+            regeneration_brief=regeneration_brief,
+            previous_contract=previous_contract,
         )
 
     def _normalize_contract(
@@ -255,11 +324,14 @@ class ContractBuilder:
         draft: ContractBuilderDraft,
         inventory: list[RuntimePathDescriptor],
         task_text: str,
-        task_type: str,
+        task_type_hint: str,
+        regeneration_brief: RegenerationBrief | None,
         job_id: UUID | str | None,
     ) -> Contract:
         version = self._resolve_contract_version(job_id)
+        task_type = self._resolve_task_type(draft.task_type, task_type_hint, task.context.existing_code)
         inputs = self._normalize_inputs(task, draft, inventory, task_type, task_text)
+        selection_fields = self._extract_selection_fields(task, task_text, inputs, inventory, task_type)
         lowcode_spec = self._resolve_lowcode_spec(task, draft, inputs, task_type, task_text)
         outputs = self._normalize_outputs(task, draft, inputs, lowcode_spec, task_type, task_text)
 
@@ -278,13 +350,35 @@ class ContractBuilder:
         if incomplete_task and not clarification_questions:
             clarification_questions.append("Уточни недостающие данные, чтобы можно было построить точный контракт.")
 
-        constraints = self._normalize_constraints(task, draft.constraints, task_type, lowcode_spec, outputs)
+        constraints = self._normalize_constraints(
+            task,
+            draft.constraints,
+            task_type,
+            inputs,
+            lowcode_spec,
+            outputs,
+            selection_fields,
+            task_text,
+        )
         edge_cases = self._normalize_edge_cases(draft.edge_cases, inputs)
         acceptance_criteria = self._normalize_acceptance_criteria(draft.acceptance_criteria)
-        expected_behavior = self._normalize_expected_behavior(draft.expected_behavior, inputs, outputs, task_type)
-        goal = self._normalize_goal(draft.goal, inputs, outputs, task_type, task_text)
+        expected_behavior = self._normalize_expected_behavior(
+            draft.expected_behavior,
+            inputs,
+            outputs,
+            task_type,
+            selection_fields,
+        )
+        goal = self._normalize_goal(
+            draft.goal,
+            inputs,
+            outputs,
+            task_type,
+            task_text,
+            selection_fields,
+        )
 
-        return Contract(
+        contract = Contract(
             contract_id=uuid4(),
             task_id=task.task_id,
             version=version,
@@ -299,6 +393,95 @@ class ContractBuilder:
             clarification_questions=clarification_questions,
             incomplete_task=incomplete_task,
         )
+        if regeneration_brief is not None and regeneration_brief.target_artifact_type.value == "contract":
+            contract = self._apply_regeneration_guidance(contract, task_text, task_type, regeneration_brief)
+        return contract
+
+    def _previous_contract_from_brief(
+        self,
+        job_id: UUID | str | None,
+        regeneration_brief: RegenerationBrief | None,
+    ) -> Contract | None:
+        if (
+            self._artifact_store is None
+            or job_id is None
+            or regeneration_brief is None
+            or regeneration_brief.target_artifact_type.value != "contract"
+        ):
+            return None
+        history = self._artifact_store.list_job_artifacts(job_id, artifact_type=self._config.artifact_type)
+        for artifact in history:
+            if artifact.version == regeneration_brief.target_artifact_version:
+                return Contract.model_validate(artifact.payload_json)
+        return None
+
+    def _draft_from_contract(self, contract: Contract) -> ContractBuilderDraft:
+        lowcode_binding = None
+        json_key = next(
+            (item.split(":", 1)[1] for item in contract.constraints if item.startswith("json_output_key:")),
+            None,
+        )
+        lua_shape = next(
+            (item.split(":", 1)[1] for item in contract.constraints if item.startswith("lua_shape:")),
+            None,
+        )
+        helper_items = next(
+            (item.split(":", 1)[1] for item in contract.constraints if item.startswith("lua_helpers:")),
+            None,
+        )
+        if json_key is not None or lua_shape is not None or helper_items is not None:
+            helpers = [] if helper_items in {None, "none"} else [item for item in helper_items.split("|") if item]
+            lowcode_binding = LowcodeBindingSpec(
+                json_key=json_key,
+                lua_shape=lua_shape if lua_shape in {"return_expression", "statement_block"} else None,
+                helper_requirements=helpers,
+            )
+
+        return ContractBuilderDraft(
+            task_type=self._task_type_from_constraints(contract.constraints),
+            goal=contract.goal,
+            expected_behavior=list(contract.expected_behavior),
+            inputs=[
+                DraftInput(
+                    name=item.name,
+                    path=item.path,
+                    source=item.source,
+                    type=item.type,
+                    required=item.required,
+                )
+                for item in contract.inputs
+            ],
+            outputs=[
+                DraftOutput(
+                    name=item.name,
+                    format=item.format,
+                    value_type=item.value_type,
+                )
+                for item in contract.outputs
+            ],
+            constraints=list(contract.constraints),
+            edge_cases=list(contract.edge_cases),
+            acceptance_criteria=list(contract.acceptance_criteria),
+            missing_information=list(contract.missing_information),
+            clarification_questions=list(contract.clarification_questions),
+            lowcode_binding=lowcode_binding,
+        )
+
+    def _resolve_task_type(
+        self,
+        draft_task_type: str | None,
+        task_type_hint: str,
+        existing_code: str | None,
+    ) -> str:
+        normalized = (draft_task_type or "").strip().casefold()
+        if normalized:
+            known = {task_type for task_type, _keywords in TASK_TYPE_KEYWORDS}
+            known.add("general_lowcode_task")
+            if normalized in known:
+                return normalized
+        if existing_code and task_type_hint == "code_extension":
+            return "code_extension"
+        return task_type_hint
 
     def _normalize_inputs(
         self,
@@ -360,24 +543,41 @@ class ContractBuilder:
         task_text: str,
     ) -> list[ContractOutput]:
         draft_output = draft.outputs[0] if draft.outputs else DraftOutput()
+        output_format = "json_lua_binding" if task.mode == TaskMode.LOWCODE_BINDING else (draft_output.format or "json")
+
+        if task_type == "code_extension" and task.context.existing_code:
+            existing_keys = self._existing_code_output_keys(task)
+            inferred_new_key = self._infer_extension_output_key(task_text, existing_keys)
+            output_names = list(existing_keys)
+            if inferred_new_key and inferred_new_key not in output_names:
+                output_names.append(inferred_new_key)
+            if not output_names:
+                output_names = [
+                    self._normalize_name(draft_output.name)
+                    or lowcode_spec.json_key
+                    or self._infer_output_key(task_text, inputs, task_type)
+                ]
+            return [
+                ContractOutput(
+                    name=name,
+                    format=output_format,
+                    value_type=self._infer_output_value_type_for_name(task_text, inputs, task_type, name),
+                )
+                for name in output_names
+            ]
+
         output_name = self._normalize_name(draft_output.name) or lowcode_spec.json_key or self._infer_output_key(
             task_text,
             inputs,
             task_type,
         )
-        value_type = self._normalize_type_name(draft_output.value_type) or self._infer_output_value_type(
+        value_type = self._normalize_type_name(draft_output.value_type) or self._infer_output_value_type_for_name(
             task_text,
             inputs,
             task_type,
+            output_name,
         )
-        output_format = "json_lua_binding" if task.mode == TaskMode.LOWCODE_BINDING else (draft_output.format or "json")
-        return [
-            ContractOutput(
-                name=output_name,
-                format=output_format,
-                value_type=value_type,
-            )
-        ]
+        return [ContractOutput(name=output_name, format=output_format, value_type=value_type)]
 
     def _resolve_lowcode_spec(
         self,
@@ -409,11 +609,42 @@ class ContractBuilder:
         task: TaskEnvelope,
         raw_constraints: list[str],
         task_type: str,
+        inputs: list[ContractInput],
         lowcode_spec: LowcodeBindingSpec,
         outputs: list[ContractOutput],
+        selection_fields: list[str],
+        task_text: str,
     ) -> list[str]:
         constraints = [self._slugify_constraint(item) for item in raw_constraints if item.strip()]
         constraints.append(f"task_type:{task_type}")
+        if selection_fields:
+            constraints.append("selection_fields:" + "|".join(selection_fields))
+            constraints.append("projection_mode:allowlist")
+        if task_type == "time_conversion":
+            target_format = self._detect_time_target_format(task_text)
+            time_formats = self._infer_time_source_constraints(task, inputs)
+            if target_format:
+                constraints.append(f"time_target_format:{target_format}")
+            if time_formats["source_format"]:
+                constraints.append(f"time_source_format:{time_formats['source_format']}")
+            if time_formats["secondary_source_format"]:
+                constraints.append(f"time_secondary_source_format:{time_formats['secondary_source_format']}")
+            if time_formats["composition"]:
+                constraints.append(f"time_composition:{time_formats['composition']}")
+        if task_type == "structure_transformation":
+            normalize_field = self._infer_normalize_field(task_text, task, inputs)
+            if normalize_field:
+                constraints.append(f"normalize_field:{normalize_field}")
+                constraints.append(f"normalization_rule:ensure_array_at_path:{normalize_field}")
+            constraints.append("mutation_mode:return_transformed_copy")
+            constraints.append(f"output_shape:{outputs[0].value_type}")
+        if task_type == "code_extension":
+            constraints.append("extension_source:existing_code")
+            constraints.append("preserve_existing_interface:true")
+            constraints.append(f"extension_mode:{self._infer_code_extension_mode(task_text, task)}")
+            existing_keys = self._existing_code_output_keys(task)
+            if existing_keys:
+                constraints.append("existing_binding_keys:" + "|".join(existing_keys))
         if task.mode == TaskMode.LOWCODE_BINDING:
             constraints.extend(LOWCODE_BASE_CONSTRAINTS)
             constraints.append(f"json_output_key:{outputs[0].name}")
@@ -459,12 +690,29 @@ class ContractBuilder:
         inputs: list[ContractInput],
         outputs: list[ContractOutput],
         task_type: str,
+        selection_fields: list[str],
     ) -> list[str]:
         behavior = self._normalize_text_list(raw_expected_behavior)
+        synthesized = False
         if not behavior:
+            synthesized = True
             for item in inputs:
                 behavior.append(f"Считать {item.name} из {item.path}")
-            behavior.append(self._behavior_line_for_task_type(task_type, outputs[0].name))
+        if task_type == "field_projection" and selection_fields:
+            specific_line = self._behavior_line_for_task_type(task_type, outputs[0].name, selection_fields)
+            if not any(
+                all(field.casefold() in line.casefold() for field in selection_fields)
+                for line in behavior
+            ):
+                behavior.append(specific_line)
+        elif task_type == "code_extension" and len(outputs) > 1:
+            output_names = ", ".join(item.name for item in outputs)
+            if not any(all(name.casefold() in line.casefold() for name in [item.name for item in outputs]) for line in behavior):
+                behavior.append(
+                    f"Сохранить существующие binding keys и вернуть расширенный binding map с ключами {output_names}"
+                )
+        elif synthesized:
+            behavior.append(self._behavior_line_for_task_type(task_type, outputs[0].name, selection_fields))
         return self._dedupe(behavior)
 
     def _normalize_goal(
@@ -474,11 +722,21 @@ class ContractBuilder:
         outputs: list[ContractOutput],
         task_type: str,
         user_prompt: str,
+        selection_fields: list[str],
     ) -> str:
-        if raw_goal and not self._is_vague(raw_goal):
+        raw_goal_is_precise = raw_goal is not None and not self._is_vague(raw_goal)
+        if task_type == "field_projection" and selection_fields:
+            required_tokens = {field.casefold() for field in selection_fields}
+            raw_goal_lc = (raw_goal or "").casefold()
+            if raw_goal_is_precise and required_tokens.issubset(set(self._tokenize(raw_goal_lc))):
+                return raw_goal.strip()
+        elif raw_goal_is_precise:
             return raw_goal.strip()
+        if task_type == "code_extension" and len(outputs) > 1:
+            output_names = ", ".join(item.name for item in outputs)
+            return f"Доработать existing_code, сохранив существующие bindings и добавив {output_names}"
         if inputs:
-            return self._goal_for_task_type(task_type, outputs[0].name, inputs[0].path)
+            return self._goal_for_task_type(task_type, outputs[0].name, inputs[0].path, selection_fields)
         return user_prompt.strip()
 
     def _append_missing_information_for_unresolved_context(
@@ -508,10 +766,11 @@ class ContractBuilder:
         task_type: str,
     ) -> ContractBuilderDraft:
         inputs = self._select_candidate_inputs(task_text, task_type, inventory)
-        output_key = self._infer_existing_code_output_key(task) or self._infer_output_key(task_text, [
+        normalized_inputs = [
             ContractInput(name=item.name, path=item.path, source=item.source, type=item.type_name, required=True)
             for item in inputs
-        ], task_type)
+        ]
+        output_key = self._infer_existing_code_output_key(task) or self._infer_output_key(task_text, normalized_inputs, task_type)
         helper_requirements = self._infer_helper_requirements([], [
             ContractInput(name=item.name, path=item.path, source=item.source, type=item.type_name, required=True)
             for item in inputs
@@ -537,22 +796,12 @@ class ContractBuilder:
             inputs=draft_inputs,
             outputs=[
                 DraftOutput(
-                    name=output_key,
+                    name=name,
                     format="json_lua_binding" if task.mode == TaskMode.LOWCODE_BINDING else "json",
-                    value_type=self._infer_output_value_type(
-                        task_text,
-                        [
-                            ContractInput(
-                                name=item.name,
-                                path=item.path,
-                                source=item.source,
-                                type=item.type_name,
-                                required=True,
-                            )
-                            for item in inputs
-                        ],
-                        task_type,
-                    ),
+                    value_type=self._infer_output_value_type_for_name(task_text, normalized_inputs, task_type, name),
+                )
+                for name in (
+                    self._heuristic_output_names(task, task_text, normalized_inputs, task_type)
                 )
             ],
             constraints=[],
@@ -640,6 +889,8 @@ class ContractBuilder:
         prompt = task_text.casefold()
         if existing_code and any(keyword in prompt for keyword in TASK_TYPE_KEYWORDS[0][1]):
             return "code_extension"
+        if self._looks_like_field_projection_request(task_text, inventory):
+            return "field_projection"
         if any(token in prompt for token in {"сконверт", "конверт", "формат"}) and any(
             {"time", "timestamp", "date", "createdat", "updatedat", "unix", "utc"} & item.tokens
             for item in inventory
@@ -651,6 +902,12 @@ class ContractBuilder:
         if any(item.path.startswith("wf.state") for item in inventory):
             return "stateful_update"
         return "general_lowcode_task"
+
+    def _task_type_from_constraints(self, constraints: list[str]) -> str | None:
+        for constraint in constraints:
+            if constraint.startswith("task_type:"):
+                return constraint.split(":", 1)[1]
+        return None
 
     def _select_candidate_inputs(
         self,
@@ -672,6 +929,8 @@ class ContractBuilder:
                 score += 4
             if task_type == "stateful_update" and descriptor.path.startswith("wf.state"):
                 score += 6
+            if task_type == "field_projection" and descriptor.type_name in {"object", "array<object>"}:
+                score += 7
             if task_type in {"extraction_value", "time_conversion", "aggregation", "stateful_update"} and descriptor.type_name in {
                 "string",
                 "number",
@@ -693,6 +952,8 @@ class ContractBuilder:
             return []
 
         candidates.sort(key=lambda item: item[0], reverse=True)
+        if task_type == "time_conversion":
+            return self._select_time_conversion_inputs(task_text, [descriptor for _, descriptor in candidates])
         selected: list[RuntimePathDescriptor] = []
         seen_paths: set[str] = set()
         for _, descriptor in candidates:
@@ -700,7 +961,7 @@ class ContractBuilder:
                 continue
             selected.append(descriptor)
             seen_paths.add(descriptor.path)
-            if task_type in {"extraction_value", "time_conversion", "code_extension", "stateful_update"}:
+            if task_type in {"extraction_value", "code_extension", "stateful_update", "field_projection"}:
                 break
             if len(selected) >= 2:
                 break
@@ -742,6 +1003,8 @@ class ContractBuilder:
             if "active" in prompt_lc or "актив" in prompt_lc:
                 return f"active{base_pascal}"
             return f"filtered{base_pascal}"
+        if task_type == "field_projection":
+            return base_name[:1].lower() + base_pascal[1:] if base_pascal else "projectedResult"
         if task_type == "structure_transformation":
             if "домен" in prompt_lc or "domain" in prompt_lc:
                 singular = base_pascal[:-1] if base_pascal.endswith("s") else base_pascal
@@ -769,6 +1032,16 @@ class ContractBuilder:
         inputs: list[ContractInput],
         task_type: str,
     ) -> str:
+        output_name = self._infer_output_key(prompt, inputs, task_type)
+        return self._infer_output_value_type_for_name(prompt, inputs, task_type, output_name)
+
+    def _infer_output_value_type_for_name(
+        self,
+        prompt: str,
+        inputs: list[ContractInput],
+        task_type: str,
+        output_name: str,
+    ) -> str:
         prompt_lc = prompt.casefold()
         input_type = inputs[0].type if inputs else "string"
         if task_type == "aggregation" and ("count" in prompt_lc or "колич" in prompt_lc):
@@ -776,7 +1049,16 @@ class ContractBuilder:
         if task_type == "time_conversion":
             target = self._detect_time_target_format(prompt)
             return "number" if target == "unix" else "string"
+        if task_type == "code_extension":
+            output_lc = output_name.casefold()
+            if any(token in output_lc for token in ("count", "sum", "num", "square", "squared", "unix", "timestamp")):
+                return "number"
+            if any(token in output_lc for token in ("iso", "time", "date")):
+                return "string"
+            return input_type
         if task_type == "filtering":
+            return input_type
+        if task_type == "field_projection":
             return input_type
         if task_type == "stateful_update":
             return input_type if input_type in {"number", "object"} else "number"
@@ -794,7 +1076,7 @@ class ContractBuilder:
         if helpers:
             return self._dedupe(helpers)
         array_inputs = any(item.type.startswith("array<") for item in inputs)
-        if task_type in {"filtering", "structure_transformation"} and array_inputs:
+        if task_type in {"filtering", "structure_transformation", "field_projection"} and array_inputs:
             return ["_utils.array.new"]
         return []
 
@@ -813,17 +1095,22 @@ class ContractBuilder:
         return "return_expression"
 
     def _infer_existing_code_output_key(self, task: TaskEnvelope) -> str | None:
+        keys = self._existing_code_output_keys(task)
+        if len(keys) == 1:
+            return keys[0]
+        return None
+
+    def _existing_code_output_keys(self, task: TaskEnvelope) -> list[str]:
         existing_code = task.context.existing_code
         if not existing_code:
-            return None
+            return []
         try:
             payload = json.loads(existing_code)
         except json.JSONDecodeError:
-            return None
-        if isinstance(payload, dict) and len(payload) == 1:
-            key = next(iter(payload))
-            return self._normalize_name(key) or None
-        return None
+            return []
+        if isinstance(payload, dict) and payload:
+            return [self._normalize_name(str(key)) or str(key) for key in payload.keys()]
+        return []
 
     def _infer_existing_code_shape(
         self,
@@ -871,8 +1158,8 @@ class ContractBuilder:
         return "unknown"
 
     def _path_name(self, path: str) -> str:
-        last = path.split(".")[-1]
-        return self._normalize_name(last) or "value"
+        alias = self._path_alias(path)
+        return alias or "value"
 
     def _normalize_name(self, value: str | None) -> str | None:
         if value is None:
@@ -881,6 +1168,152 @@ class ContractBuilder:
         if not compact or self._is_vague(compact):
             return None
         return self._to_camel_case(compact)
+
+    def _path_alias(self, path: str) -> str | None:
+        parts = [part for part in path.split(".") if part]
+        if not parts:
+            return None
+
+        structural = {"wf", "vars", "state", "initvariables", "context"}
+        meaningful_parts = [part for part in parts if part.casefold() not in structural]
+        if not meaningful_parts:
+            meaningful_parts = parts[-2:] if len(parts) >= 2 else parts
+
+        leaf = meaningful_parts[-1]
+        normalized_leaf = self._normalize_name(leaf)
+        if normalized_leaf is not None:
+            return normalized_leaf
+
+        for ancestor in reversed(meaningful_parts[:-1]):
+            normalized_ancestor = self._normalize_name(ancestor)
+            if normalized_ancestor is not None:
+                leaf_pascal = self._to_pascal_case(leaf)
+                return f"{normalized_ancestor}{leaf_pascal}" if leaf_pascal else normalized_ancestor
+
+        fallback_parts = meaningful_parts[-2:] if len(meaningful_parts) >= 2 else meaningful_parts
+        fallback = self._to_camel_case(" ".join(fallback_parts))
+        return fallback or None
+
+    def _heuristic_output_names(
+        self,
+        task: TaskEnvelope,
+        task_text: str,
+        inputs: list[ContractInput],
+        task_type: str,
+    ) -> list[str]:
+        if task_type != "code_extension":
+            return [self._infer_existing_code_output_key(task) or self._infer_output_key(task_text, inputs, task_type)]
+        existing_keys = self._existing_code_output_keys(task)
+        inferred_new_key = self._infer_extension_output_key(task_text, existing_keys)
+        result = list(existing_keys)
+        if inferred_new_key and inferred_new_key not in result:
+            result.append(inferred_new_key)
+        if not result:
+            result.append(self._infer_output_key(task_text, inputs, task_type))
+        return result
+
+    def _infer_extension_output_key(self, task_text: str, existing_keys: list[str]) -> str | None:
+        prompt_lc = task_text.casefold()
+        if not any(marker in prompt_lc for marker in ("добав", "допол", "extend", "add", "augment")):
+            return None
+        existing_lookup = {key.casefold() for key in existing_keys}
+        semantic_key = self._semantic_extension_output_key(task_text)
+        if semantic_key is not None and semantic_key.casefold() not in existing_lookup:
+            return semantic_key
+        for candidate in self._extract_prompt_identifiers(task_text):
+            normalized = self._normalize_name(candidate)
+            if normalized is None or normalized.casefold() in existing_lookup:
+                continue
+            return normalized
+        return None
+
+    def _infer_time_source_constraints(
+        self,
+        task: TaskEnvelope,
+        inputs: list[ContractInput],
+    ) -> dict[str, str | None]:
+        if len(inputs) >= 2:
+            inferred = [self._infer_time_source_format(task, item.path) for item in inputs[:2]]
+            if "date_yyyymmdd" in inferred and "time_hhmmss" in inferred:
+                return {
+                    "source_format": "date_plus_time_parts",
+                    "secondary_source_format": "time_hhmmss" if inferred[0] == "date_yyyymmdd" else "date_yyyymmdd",
+                    "composition": "compose_from_parts",
+                }
+        primary_format = self._infer_time_source_format(task, inputs[0].path) if inputs else None
+        return {
+            "source_format": primary_format,
+            "secondary_source_format": None,
+            "composition": "single_input" if primary_format else None,
+        }
+
+    def _infer_time_source_format(self, task: TaskEnvelope, path: str) -> str | None:
+        sample = self._get_path(task.context.runtime_payload or {}, path)
+        if isinstance(sample, (int, float)):
+            return "epoch_seconds"
+        if isinstance(sample, str):
+            if re.fullmatch(r"\d{8}", sample):
+                return "date_yyyymmdd"
+            if re.fullmatch(r"\d{6}", sample):
+                return "time_hhmmss"
+            if re.match(r"^\d{4}-\d{2}-\d{2}T", sample):
+                return "iso8601"
+        tokens = set(self._tokenize(path))
+        if {"datum", "date"} & tokens:
+            return "date_yyyymmdd"
+        if {"time"} & tokens:
+            return "time_hhmmss"
+        if {"timestamp", "unix"} & tokens:
+            return "epoch_seconds"
+        return None
+
+    def _time_conversion_selection_is_complete(self, selected: list[RuntimePathDescriptor]) -> bool:
+        if not selected:
+            return False
+        if len(selected) == 1:
+            return False
+        token_sets = [descriptor.tokens for descriptor in selected]
+        return any({"date", "datum"} & tokens for tokens in token_sets) and any({"time"} & tokens for tokens in token_sets)
+
+    def _infer_normalize_field(
+        self,
+        task_text: str,
+        task: TaskEnvelope,
+        inputs: list[ContractInput],
+    ) -> str | None:
+        prompt_identifiers = self._extract_prompt_identifiers(task_text)
+        prompt_tokens = set(self._tokenize(task_text))
+        nested_candidate_values: list[str] = []
+        object_candidate_values: list[str] = []
+        runtime_payload = task.context.runtime_payload or {}
+        for input_item in inputs:
+            sample = self._get_path(runtime_payload, input_item.path)
+            if isinstance(sample, list) and sample and isinstance(sample[0], dict):
+                nested_candidate_values.extend(str(key) for key in sample[0].keys())
+            elif isinstance(sample, dict):
+                object_candidate_values.extend(str(key) for key in sample.keys())
+        nested_match = self._match_prompt_field_candidate(prompt_identifiers, prompt_tokens, nested_candidate_values)
+        if nested_match is not None:
+            return nested_match
+        object_match = self._match_prompt_field_candidate(prompt_identifiers, prompt_tokens, object_candidate_values)
+        if object_match is not None:
+            return object_match
+        nested_lookup = {value.casefold(): value for value in nested_candidate_values}
+        if "items" in nested_lookup:
+            return nested_lookup["items"]
+        object_lookup = {value.casefold(): value for value in object_candidate_values}
+        if "items" in object_lookup:
+            return object_lookup["items"]
+        return None
+
+    def _infer_code_extension_mode(self, task_text: str, task: TaskEnvelope) -> str:
+        existing_keys = self._existing_code_output_keys(task)
+        new_key = self._infer_extension_output_key(task_text, existing_keys)
+        if new_key is not None:
+            return "add_derived_binding"
+        if any(marker in task_text.casefold() for marker in ("исправ", "patch", "fix")):
+            return "patch_binding"
+        return "augment_bindings"
 
     def _normalize_type_name(self, value: str | None) -> str | None:
         if value is None:
@@ -934,6 +1367,42 @@ class ContractBuilder:
         tokens = set(self._tokenize(value))
         return bool(tokens) and tokens.issubset(VAGUE_TERMS)
 
+    def _apply_regeneration_guidance(
+        self,
+        contract: Contract,
+        task_text: str,
+        task_type: str,
+        regeneration_brief: RegenerationBrief,
+    ) -> Contract:
+        reason_codes = set(regeneration_brief.reason_codes)
+        inputs = list(contract.inputs)
+        outputs = list(contract.outputs)
+
+        if "vague_input_name" in reason_codes:
+            inputs = [
+                item.model_copy(update={"name": self._path_alias(item.path) or item.name})
+                for item in inputs
+            ]
+
+        if "vague_output_name" in reason_codes:
+            inferred_output = self._infer_output_key(task_text, inputs, task_type)
+            outputs = [outputs[0].model_copy(update={"name": inferred_output})]
+            constraints = [
+                item
+                for item in contract.constraints
+                if not item.startswith("json_output_key:")
+            ] + [f"json_output_key:{inferred_output}"]
+        else:
+            constraints = list(contract.constraints)
+
+        return contract.model_copy(
+            update={
+                "inputs": inputs,
+                "outputs": outputs,
+                "constraints": self._dedupe(constraints),
+            }
+        )
+
     def _slugify_constraint(self, value: str) -> str:
         text = value.strip()
         if ":" in text:
@@ -941,7 +1410,18 @@ class ContractBuilder:
             return f"{self._slugify_constraint(left)}:{right.strip()}"
         return re.sub(r"[^a-z0-9_]+", "_", text.casefold().replace(" ", "_")).strip("_")
 
-    def _goal_for_task_type(self, task_type: str, output_key: str, primary_path: str) -> str:
+    def _goal_for_task_type(
+        self,
+        task_type: str,
+        output_key: str,
+        primary_path: str,
+        selection_fields: list[str] | None = None,
+    ) -> str:
+        if task_type == "field_projection" and selection_fields:
+            return (
+                f"Очистить структуру из {primary_path}, сохранив только поля "
+                f"{', '.join(selection_fields)}, и вернуть {output_key}"
+            )
         templates = {
             "extraction_value": f"Получить {output_key} из {primary_path}",
             "filtering": f"Отфильтровать данные из {primary_path} и вернуть {output_key}",
@@ -954,7 +1434,17 @@ class ContractBuilder:
         }
         return templates.get(task_type, f"Сформировать {output_key} из {primary_path}")
 
-    def _behavior_line_for_task_type(self, task_type: str, output_key: str) -> str:
+    def _behavior_line_for_task_type(
+        self,
+        task_type: str,
+        output_key: str,
+        selection_fields: list[str] | None = None,
+    ) -> str:
+        if task_type == "field_projection" and selection_fields:
+            return (
+                f"Вернуть результат в ключе {output_key}, сохранив в каждом объекте только поля "
+                f"{', '.join(selection_fields)}"
+            )
         templates = {
             "extraction_value": f"Вернуть вычисленное значение в ключе {output_key}",
             "filtering": f"Вернуть отфильтрованный результат в ключе {output_key}",
@@ -974,6 +1464,194 @@ class ContractBuilder:
             return "unix"
         return None
 
+    def _looks_like_field_projection_request(
+        self,
+        task_text: str,
+        inventory: list[RuntimePathDescriptor],
+    ) -> bool:
+        prompt_lc = task_text.casefold()
+        if not any(marker in prompt_lc for marker in FIELD_PROJECTION_MARKERS):
+            return False
+        if not self._has_field_selection_marker(task_text):
+            return False
+        if not any(item.type_name in {"object", "array<object>"} for item in inventory):
+            return False
+        return len(self._extract_prompt_identifiers(task_text)) >= 2
+
+    def _extract_selection_fields(
+        self,
+        task: TaskEnvelope,
+        task_text: str,
+        inputs: list[ContractInput],
+        inventory: list[RuntimePathDescriptor],
+        task_type: str,
+    ) -> list[str]:
+        if task_type != "field_projection":
+            return []
+        available_keys = self._available_object_keys(task, inputs, inventory)
+        prompt_fields = self._extract_prompt_identifiers(task_text)
+        if not available_keys:
+            return prompt_fields
+        key_lookup = {key.casefold(): key for key in available_keys}
+        result: list[str] = []
+        seen: set[str] = set()
+        for field in prompt_fields:
+            actual = key_lookup.get(field.casefold())
+            if actual is None or actual in seen:
+                continue
+            seen.add(actual)
+            result.append(actual)
+        return result
+
+    def _extract_prompt_identifiers(self, task_text: str) -> list[str]:
+        segments = [match.group(1) for match in FIELD_LIST_CONTEXT_RE.finditer(task_text)]
+        if not segments:
+            segments = [task_text]
+        result: list[str] = []
+        seen: set[str] = set()
+        for segment in segments:
+            for candidate in IDENTIFIER_RE.findall(segment):
+                lowered = candidate.casefold()
+                if lowered in VAGUE_TERMS or len(candidate) <= 1:
+                    continue
+                if lowered in {"wf", "vars", "state", "initvariables", "context"}:
+                    continue
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                result.append(candidate)
+        return result
+
+    def _select_time_conversion_inputs(
+        self,
+        task_text: str,
+        candidates: list[RuntimePathDescriptor],
+    ) -> list[RuntimePathDescriptor]:
+        if not candidates:
+            return []
+        if self._prefers_composed_time_inputs(task_text, candidates):
+            pair = self._best_time_part_pair(candidates)
+            if pair is not None:
+                return list(pair)
+        return [candidates[0]]
+
+    def _prefers_composed_time_inputs(
+        self,
+        task_text: str,
+        candidates: list[RuntimePathDescriptor],
+    ) -> bool:
+        prompt_lc = task_text.casefold()
+        explicit_parts = "yyyymmdd" in prompt_lc and "hhmmss" in prompt_lc
+        mentions_date_and_time = (
+            any(marker in prompt_lc for marker in ("date", "datum", "дата", "дат"))
+            and any(marker in prompt_lc for marker in ("time", "время", "врем"))
+        )
+        if not explicit_parts and not mentions_date_and_time:
+            return False
+        return self._best_time_part_pair(candidates) is not None
+
+    def _best_time_part_pair(
+        self,
+        candidates: list[RuntimePathDescriptor],
+    ) -> tuple[RuntimePathDescriptor, RuntimePathDescriptor] | None:
+        indexed = list(enumerate(candidates))
+        date_candidates = [(index, descriptor) for index, descriptor in indexed if self._looks_like_date_part(descriptor)]
+        time_candidates = [(index, descriptor) for index, descriptor in indexed if self._looks_like_time_part(descriptor)]
+        if not date_candidates or not time_candidates:
+            return None
+
+        best_pair: tuple[int, int, RuntimePathDescriptor, RuntimePathDescriptor] | None = None
+        for date_index, date_descriptor in date_candidates:
+            for time_index, time_descriptor in time_candidates:
+                if date_descriptor.path == time_descriptor.path:
+                    continue
+                same_parent = int(self._parent_path(date_descriptor.path) == self._parent_path(time_descriptor.path))
+                score = same_parent * 1000 - (date_index + time_index)
+                if best_pair is None or score > best_pair[0]:
+                    best_pair = (score, same_parent, date_descriptor, time_descriptor)
+        if best_pair is None:
+            return None
+        return best_pair[2], best_pair[3]
+
+    def _looks_like_date_part(self, descriptor: RuntimePathDescriptor) -> bool:
+        if descriptor.type_name != "string":
+            return False
+        tokens = descriptor.tokens
+        return bool({"date", "datum"} & tokens)
+
+    def _looks_like_time_part(self, descriptor: RuntimePathDescriptor) -> bool:
+        if descriptor.type_name != "string":
+            return False
+        tokens = descriptor.tokens
+        return "time" in tokens and "timestamp" not in tokens
+
+    def _parent_path(self, path: str) -> str:
+        return path.rsplit(".", 1)[0] if "." in path else path
+
+    def _match_prompt_field_candidate(
+        self,
+        prompt_identifiers: list[str],
+        prompt_tokens: set[str],
+        candidate_values: list[str],
+    ) -> str | None:
+        if not candidate_values:
+            return None
+        candidate_lookup = {value.casefold(): value for value in candidate_values}
+        for identifier in prompt_identifiers:
+            actual = candidate_lookup.get(identifier.casefold())
+            if actual is not None:
+                return actual
+        for candidate in candidate_values:
+            candidate_tokens = set(self._tokenize(candidate))
+            if candidate_tokens and candidate_tokens.issubset(prompt_tokens):
+                return candidate
+        return None
+
+    def _semantic_extension_output_key(self, task_text: str) -> str | None:
+        tokens = self._tokenize(task_text)
+        if self._contains_token_stem(tokens, "squar", "квадрат"):
+            return "squared"
+        if self._contains_token_stem(tokens, "double", "удво"):
+            return "doubled"
+        if self._contains_token_stem(tokens, "count", "колич"):
+            return "count"
+        if self._contains_token_stem(tokens, "unix", "timestamp", "таймстамп"):
+            return "unixTimestamp"
+        if self._contains_token_stem(tokens, "iso", "8601"):
+            return "isoTime"
+        if self._contains_token_stem(tokens, "domain", "домен"):
+            return "domain"
+        return None
+
+    def _contains_token_stem(self, tokens: list[str], *stems: str) -> bool:
+        return any(any(token.startswith(stem) for stem in stems) for token in tokens)
+
+    def _available_object_keys(
+        self,
+        task: TaskEnvelope,
+        inputs: list[ContractInput],
+        inventory: list[RuntimePathDescriptor],
+    ) -> list[str]:
+        runtime_payload = task.context.runtime_payload or {}
+        candidate_paths = [item.path for item in inputs]
+        if not candidate_paths:
+            candidate_paths = [item.path for item in inventory if item.type_name in {"object", "array<object>"}]
+        for path in candidate_paths:
+            value = self._get_path(runtime_payload, path)
+            if isinstance(value, list) and value and isinstance(value[0], dict):
+                return [str(key) for key in value[0].keys()]
+            if isinstance(value, dict):
+                return [str(key) for key in value.keys()]
+        return []
+
+    def _get_path(self, payload: dict[str, Any], path: str) -> Any:
+        current: Any = payload
+        for part in path.split("."):
+            if not isinstance(current, dict) or part not in current:
+                return None
+            current = current[part]
+        return current
+
     def _task_text(self, task: TaskEnvelope) -> str:
         answered_lines = [
             f"{item.question} Ответ: {item.answer}"
@@ -983,6 +1661,9 @@ class ContractBuilder:
         if not answered_lines:
             return task.user_prompt
         return task.user_prompt + "\n" + "\n".join(answered_lines)
+
+    def _has_field_selection_marker(self, task_text: str) -> bool:
+        return FIELD_SELECTION_RE.search(task_text) is not None
 
 
 __all__ = [

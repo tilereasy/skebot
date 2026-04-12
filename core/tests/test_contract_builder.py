@@ -11,6 +11,8 @@ from skebot_core.llm_adapter import GenerationSettings, LLMRequestError
 from skebot_core.schemas import (
     AgentEventStatus,
     ComplexityLevel,
+    RegenerationBrief,
+    ReviewArtifactType,
     TASK_ENVELOPE_EXAMPLE,
     TaskEnvelope,
     WorkflowStage,
@@ -58,6 +60,104 @@ def make_task(
 
 
 class ContractBuilderTest(unittest.TestCase):
+    def test_time_conversion_from_date_and_time_parts_uses_two_inputs_and_compose_constraint(self) -> None:
+        task = make_task(
+            "Преобразуй время из формата 'YYYYMMDD' и 'HHMMSS' в строку в формате ISO 8601 с использованием Lua.",
+            {"wf": {"vars": {"json": {"IDOC": {"ZCDF_HEAD": {"DATUM": "20231015", "TIME": "153000"}}}}}},
+        )
+        builder = ContractBuilder(FailingLLMAdapter())
+
+        contract = builder.build_contract(task)
+
+        self.assertEqual(
+            [item.path for item in contract.inputs],
+            ["wf.vars.json.IDOC.ZCDF_HEAD.DATUM", "wf.vars.json.IDOC.ZCDF_HEAD.TIME"],
+        )
+        self.assertIn("time_source_format:date_plus_time_parts", contract.constraints)
+        self.assertIn("time_secondary_source_format:time_hhmmss", contract.constraints)
+        self.assertIn("time_composition:compose_from_parts", contract.constraints)
+
+    def test_structure_transformation_prefers_nested_normalize_field_from_runtime_keys(self) -> None:
+        task = make_task(
+            "Как преобразовать структуру данных так, чтобы все элементы items в ZCDF_PACKAGES всегда были представлены в виде массивов, даже если они изначально не являются массивами",
+            {
+                "wf": {
+                    "vars": {
+                        "json": {
+                            "IDOC": {
+                                "ZCDF_HEAD": {
+                                    "ZCDF_PACKAGES": [
+                                        {"items": [{"sku": "A"}, {"sku": "B"}]},
+                                        {"items": {"sku": "C"}},
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        builder = ContractBuilder(FailingLLMAdapter())
+
+        contract = builder.build_contract(task)
+
+        self.assertIn("normalize_field:items", contract.constraints)
+        self.assertIn("normalization_rule:ensure_array_at_path:items", contract.constraints)
+
+    def test_code_extension_infers_semantic_output_key_for_derived_binding(self) -> None:
+        task = make_task(
+            "Добавь переменную с квадратом числа",
+            {"wf": {"vars": {}}},
+            existing_code='{"num":"lua{return tonumber(\'5\')}lua"}',
+        )
+        builder = ContractBuilder(FailingLLMAdapter())
+
+        contract = builder.build_contract(task)
+
+        self.assertEqual([item.name for item in contract.outputs], ["num", "squared"])
+        self.assertIn("extension_mode:add_derived_binding", contract.constraints)
+
+    def test_regeneration_brief_rewrites_vague_input_name_to_path_alias(self) -> None:
+        task = make_task(
+            "Возьми данные из точного runtime path и верни результат",
+            {"wf": {"vars": {"RESTbody": {"result": [{"id": 1}]}}}},
+        )
+        adapter = RecordingLLMAdapter(
+            ContractBuilderDraft(
+                task_type="extraction_value",
+                goal="Получить result",
+                inputs=[DraftInput(name="result", path="wf.vars.RESTbody.result", type="array<object>")],
+                outputs=[DraftOutput(name="result", value_type="array<object>")],
+                constraints=["use direct data access"],
+            )
+        )
+        regeneration_brief = RegenerationBrief(
+            regeneration_brief_id="3f9f8fdf-4e57-43fe-8d6e-d4e5a5a4c2bc",
+            version=1,
+            target_artifact_type=ReviewArtifactType.CONTRACT,
+            target_artifact_version=1,
+            source_stage=WorkflowStage.CONTRACT_REVIEW,
+            trigger_review_id="3539d4ef-64eb-4e80-b9ba-a3314f77b00d",
+            reason_codes=["vague_input_name"],
+            missing_requirements=[],
+            hallucinated_requirements=[],
+            weakened_requirements=["Input использует vague name."],
+            clarification_questions=[],
+            artifact_fingerprint="contract:result",
+            review_fingerprint="contract:regenerate:vague_input_name",
+            strategy_level=1,
+            required_changes=["Заменить vague input.name на alias из path."],
+            do_not_repeat=["Не использовать result/value/data для inputs."],
+        )
+        builder = ContractBuilder(adapter)
+
+        contract = builder.build_contract(task, regeneration_brief=regeneration_brief)
+
+        self.assertEqual(contract.inputs[0].path, "wf.vars.RESTbody.result")
+        self.assertEqual(contract.inputs[0].name, "restbodyResult")
+        self.assertIn("regeneration_brief", adapter.calls[0][0])
+        self.assertIn("vague_input_name", adapter.calls[0][0])
+
     def test_builder_uses_llm_prompt_and_normalizes_vague_draft_fields(self) -> None:
         task = make_task(
             "Из полученного списка email получи последний",
@@ -84,6 +184,31 @@ class ContractBuilderTest(unittest.TestCase):
         self.assertEqual(adapter.calls[0][1].prompt_template_id, "contract-builder.v1")
         self.assertIn("wf.vars.emails :: array<string>", adapter.calls[0][0])
         self.assertIn("не используй vague-поля", adapter.calls[0][0])
+
+    def test_field_projection_prompt_adds_selection_fields_and_specific_behavior(self) -> None:
+        task = make_task(
+            "Для полученных данных очисти значения переменных ID, ENTITY_ID, CALL",
+            {
+                "wf": {
+                    "vars": {
+                        "RESTbody": {
+                            "result": [
+                                {"ID": 1, "ENTITY_ID": 2, "CALL": "x", "OTHER": "drop"},
+                            ]
+                        }
+                    }
+                }
+            },
+        )
+        builder = ContractBuilder(FailingLLMAdapter())
+
+        contract = builder.build_contract(task)
+
+        self.assertEqual(contract.inputs[0].path, "wf.vars.RESTbody.result")
+        self.assertIn("task_type:field_projection", contract.constraints)
+        self.assertIn("selection_fields:ID|ENTITY_ID|CALL", contract.constraints)
+        self.assertTrue(any("ID, ENTITY_ID, CALL" in line for line in contract.expected_behavior))
+        self.assertIn("ID, ENTITY_ID, CALL", contract.goal)
 
     def test_fallback_builder_produces_stable_contracts_for_typical_tasks(self) -> None:
         builder = ContractBuilder(FailingLLMAdapter())
@@ -129,6 +254,27 @@ class ContractBuilderTest(unittest.TestCase):
                 "wf.vars.emails",
                 "emailDomains",
                 "task_type:structure_transformation",
+                "lua_shape:statement_block",
+                False,
+            ),
+            (
+                make_task(
+                    "Очисти поля ID, ENTITY_ID, CALL в ответе",
+                    {
+                        "wf": {
+                            "vars": {
+                                "RESTbody": {
+                                    "result": [
+                                        {"ID": 1, "ENTITY_ID": 2, "CALL": "x", "OTHER": "drop"}
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                ),
+                "wf.vars.RESTbody.result",
+                "restbodyResult",
+                "task_type:field_projection",
                 "lua_shape:statement_block",
                 False,
             ),

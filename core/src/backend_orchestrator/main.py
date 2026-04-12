@@ -15,13 +15,10 @@ from skebot_core.orchestrator import OrchestrationResult, PipelineOrchestrator
 from skebot_core.schemas import (
     AgentEventStatus,
     CodeCandidate,
-    Contract,
-    RepairBrief,
-    ReviewDecision,
-    RootCause,
     TaskEnvelope,
     WorkflowStage,
 )
+from skebot_core.suggestion_generator import SuggestionGenerator
 from skebot_core.test_planner import TestPlanner
 from skebot_core.test_plan_reviewer import TestPlanReviewer
 from skebot_core.tester import Tester
@@ -74,6 +71,10 @@ app.state.executor_client = ExecutorHTTPClient.from_env()
 app.state.clarification_workflow = ClarificationWorkflow(
     artifact_store=app.state.artifact_store,
 )
+app.state.suggestion_generator = SuggestionGenerator(
+    llm_adapter=app.state.llm_adapter,
+    artifact_store=app.state.artifact_store,
+)
 app.state.orchestrator = PipelineOrchestrator(
     artifact_store=app.state.artifact_store,
     contract_builder=app.state.contract_builder,
@@ -121,7 +122,12 @@ async def generate_code(task: TaskEnvelope) -> GenerateResponse:
     result = app.state.orchestrator.start_job(task)
     pipeline = _serialize_pipeline_result(result)
     candidate = _get_latest_artifact_model(result.job_id, "code_candidate", CodeCandidate)
-    suggestions = _build_generate_suggestions(result.job_id)
+    suggestion_artifact = app.state.suggestion_generator.generate_for_job(
+        result.job_id,
+        status=result.status,
+        current_stage=result.current_stage,
+        stop_reason=result.stop_reason,
+    )
     return GenerateResponse(
         job_id=pipeline.job_id,
         status=pipeline.status,
@@ -129,62 +135,8 @@ async def generate_code(task: TaskEnvelope) -> GenerateResponse:
         iteration_count=pipeline.iteration_count,
         stop_reason=pipeline.stop_reason,
         code=candidate.code if candidate is not None else None,
-        suggestions=suggestions,
+        suggestions=app.state.suggestion_generator.flatten(suggestion_artifact),
     )
-
-
-def _build_generate_suggestions(job_id: UUID | str) -> list[str]:
-    contract = _get_latest_artifact_model(job_id, "contract", Contract)
-    contract_review = _get_latest_artifact_model(job_id, "contract_review_decision", ReviewDecision)
-    test_review = _get_latest_artifact_model(job_id, "test_plan_review_decision", ReviewDecision)
-    repair_brief = _get_latest_artifact_model(job_id, "repair_brief", RepairBrief)
-    suggestions: list[str] = []
-
-    if contract is not None:
-        suggestions.extend(f"Уточните недостающие данные: {item}" for item in contract.missing_information)
-        suggestions.extend(contract.clarification_questions)
-        if contract.edge_cases:
-            preview = "; ".join(contract.edge_cases[:2])
-            suggestions.append(f"Зафиксируйте ожидаемое поведение на edge cases: {preview}.")
-        if any(output.format == "json_lua_binding" for output in contract.outputs):
-            output_names = ", ".join(output.name for output in contract.outputs)
-            suggestions.append(
-                f"Если важен формат lowcode binding, указывайте output key и формат результата явно: {output_names}."
-            )
-
-    for review in (contract_review, test_review):
-        if review is None:
-            continue
-        suggestions.extend(f"Добавьте в постановку явное требование: {item}" for item in review.missing_requirements)
-        suggestions.extend(f"Сделайте требование конкретнее: {item}" for item in review.weakened_requirements)
-        suggestions.extend(review.clarification_questions)
-
-    if repair_brief is not None:
-        if repair_brief.suspected_root_cause == RootCause.CODE:
-            suggestions.extend(
-                f"Чтобы сократить repair-итерации, заранее уточняйте: {item}" for item in repair_brief.fix_targets
-            )
-        elif repair_brief.suspected_root_cause == RootCause.TASK:
-            suggestions.extend(repair_brief.clarification_questions)
-        elif repair_brief.suspected_root_cause == RootCause.EXECUTOR:
-            suggestions.append("Проверьте доступность локального runtime и инфраструктурных зависимостей.")
-
-    if not suggestions:
-        suggestions.append("Добавьте пример входа и ожидаемого результата, чтобы сократить число итераций.")
-
-    return _dedupe_preserve_order(suggestions)[:5]
-
-
-def _dedupe_preserve_order(items: list[str]) -> list[str]:
-    result: list[str] = []
-    seen: set[str] = set()
-    for item in items:
-        normalized = item.strip()
-        if not normalized or normalized in seen:
-            continue
-        seen.add(normalized)
-        result.append(normalized)
-    return result
 
 
 @app.post(

@@ -22,6 +22,7 @@ from skebot_core.schemas import (
     ComplexityLevel,
     Contract,
     TaskEnvelope,
+    UserSuggestionsArtifact,
     WorkflowStage,
 )
 
@@ -44,6 +45,53 @@ class FakeOrchestrator:
         )
 
 
+class FakeSuggestionGenerator:
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def generate_for_job(self, job_id, *, status, current_stage, stop_reason) -> UserSuggestionsArtifact:
+        self.calls.append(
+            {
+                "job_id": job_id,
+                "status": status,
+                "current_stage": current_stage,
+                "stop_reason": stop_reason,
+            }
+        )
+        if status == AgentEventStatus.WAITING_USER_CLARIFICATION:
+            return UserSuggestionsArtifact(
+                suggestion_id=uuid4(),
+                version=1,
+                current_stage=current_stage,
+                trigger_status=status,
+                trigger_stop_reason=stop_reason,
+                source="fake",
+                summary="Нужны уточнения.",
+                needs_user_input=True,
+                questions=["Какой key нужен в результате?"],
+                suggestions=["Добавьте пример ожидаемого ответа."],
+            )
+        return UserSuggestionsArtifact(
+            suggestion_id=uuid4(),
+            version=1,
+            current_stage=current_stage,
+            trigger_status=status,
+            trigger_stop_reason=stop_reason,
+            source="fake",
+            summary="Можно улучшить результат.",
+            needs_user_input=False,
+            questions=[],
+            suggestions=[
+                "Зафиксируйте ожидаемое поведение на edge cases.",
+                "Если хотите, можно добавить ещё один output key.",
+            ],
+        )
+
+    @staticmethod
+    def flatten(artifact: UserSuggestionsArtifact) -> list[str]:
+        return artifact.questions + artifact.suggestions
+
+
 class BackendOrchestratorApiTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tempdir = tempfile.TemporaryDirectory()
@@ -53,15 +101,19 @@ class BackendOrchestratorApiTest(unittest.TestCase):
         )
         self._original_orchestrator = app.state.orchestrator
         self._original_artifact_store = app.state.artifact_store
+        self._original_suggestion_generator = app.state.suggestion_generator
         self._fake_orchestrator = FakeOrchestrator()
+        self._fake_suggestion_generator = FakeSuggestionGenerator()
         app.state.orchestrator = self._fake_orchestrator
         app.state.artifact_store = self._store
+        app.state.suggestion_generator = self._fake_suggestion_generator
         self._client = TestClient(app)
 
     def tearDown(self) -> None:
         self._client.close()
         app.state.orchestrator = self._original_orchestrator
         app.state.artifact_store = self._original_artifact_store
+        app.state.suggestion_generator = self._original_suggestion_generator
 
     def test_generate_endpoint_runs_pipeline_and_returns_final_code_and_suggestions(self) -> None:
         payload = self._task_payload()
@@ -90,6 +142,7 @@ class BackendOrchestratorApiTest(unittest.TestCase):
         self.assertGreaterEqual(len(body["suggestions"]), 2)
         self.assertTrue(any("edge cases" in item for item in body["suggestions"]))
         self.assertTrue(any("output key" in item for item in body["suggestions"]))
+        self.assertEqual(len(self._fake_suggestion_generator.calls), 1)
 
     def test_generate_endpoint_returns_null_code_when_pipeline_stops_before_coding(self) -> None:
         payload = self._task_payload()

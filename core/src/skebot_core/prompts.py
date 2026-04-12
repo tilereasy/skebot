@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from skebot_core.schemas import Contract, RepairBrief, TaskEnvelope, TestPlan
+from skebot_core.schemas import Contract, RegenerationBrief, RepairBrief, TaskEnvelope, TestPlan
 
 
 JSON_PROMPT_PREFIX = (
@@ -74,17 +74,75 @@ def build_generate_endpoint_prompt(prompt: str) -> str:
 """.strip()
 
 
+def build_user_suggestions_prompt(
+    *,
+    task: TaskEnvelope,
+    pipeline_result: dict[str, Any],
+    context_summary: dict[str, Any],
+) -> str:
+    task_json = json.dumps(
+        {
+            "task_id": str(task.task_id),
+            "language": task.language,
+            "mode": task.mode.value,
+            "user_prompt": task.user_prompt,
+            "ui_settings": task.ui_settings.model_dump(mode="json"),
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+    pipeline_json = json.dumps(pipeline_result, ensure_ascii=False, indent=2)
+    context_json = json.dumps(context_summary, ensure_ascii=False, indent=2)
+
+    return f"""
+Ты Suggestion Generator для endpoint `/generate`.
+Твоя задача: сформировать полезный артефакт рекомендаций для пользователя после завершения pipeline.
+Верни только JSON, который соответствует целевой схеме.
+
+Правила:
+- отвечай на языке задачи;
+- если pipeline остановился до успешного завершения или просит user clarification, сформулируй конкретные вопросы пользователю в `questions`;
+- если pipeline успешно завершился, не задавай блокирующих вопросов: в `suggestions` предложи 2-5 полезных улучшений или следующих шагов;
+- при успешном результате хотя бы один пункт в `suggestions` должен быть мягким follow-up предложением вида "если хотите, можно ...";
+- не выдумывай отсутствующий context: опирайся только на pipeline result и доступные артефакты;
+- `summary` должна кратко объяснять, чего сейчас не хватает или что можно улучшить;
+- `questions` должны быть короткими и конкретными;
+- `suggestions` должны быть прикладными, а не общими фразами.
+
+Task envelope:
+{task_json}
+
+Pipeline result:
+{pipeline_json}
+
+Available job context:
+{context_json}
+""".strip()
+
+
 def build_contract_builder_prompt(
     *,
     task: TaskEnvelope,
     task_type: str,
     runtime_inventory_lines: list[str],
+    regeneration_brief: RegenerationBrief | None = None,
+    previous_contract: Contract | None = None,
 ) -> str:
     existing_code = task.context.existing_code or "<absent>"
     files_summary = json.dumps(task.context.model_dump(mode="json").get("files", []), ensure_ascii=False)
     clarification_summary = json.dumps(
         task.context.model_dump(mode="json").get("clarification_history", []),
         ensure_ascii=False,
+    )
+    regeneration_brief_json = (
+        json.dumps(regeneration_brief.model_dump(mode="json"), ensure_ascii=False, indent=2)
+        if regeneration_brief is not None
+        else "<absent>"
+    )
+    previous_contract_json = (
+        json.dumps(previous_contract.model_dump(mode="json"), ensure_ascii=False, indent=2)
+        if previous_contract is not None
+        else "<absent>"
     )
     runtime_lines = "\n".join(runtime_inventory_lines)
 
@@ -99,6 +157,10 @@ def build_contract_builder_prompt(
 - для mode=lowcode_binding обязательно определи output JSON key, lua shape и helper requirements;
 - constraints должны быть machine-readable;
 - если existing_code нужен, а его нет, пометь задачу как неполную.
+- если detected_task_type_hint=code_extension, existing_code — это backend source metadata, а не runtime path внутри Lua;
+- если задача требует дополнить existing_code, outputs должны сохранять существующие bindings и включать новые bindings, которые нужно добавить;
+- если regeneration_brief присутствует, это повторная итерация: исправь required_changes, не повторяй do_not_repeat и не возвращай прежний нормализованный контракт без реальных изменений в проблемных местах;
+- если previous_contract присутствует, используй его как предыдущую версию, которую нужно улучшить, а не копировать.
 
 Task envelope:
 - task_id: {task.task_id}
@@ -118,6 +180,12 @@ files:
 
 clarification_history:
 {clarification_summary}
+
+regeneration_brief:
+{regeneration_brief_json}
+
+previous_contract:
+{previous_contract_json}
 """.strip()
 
 
@@ -170,8 +238,23 @@ Contract:
 """.strip()
 
 
-def build_test_planner_prompt(*, contract: Contract) -> str:
+def build_test_planner_prompt(
+    *,
+    contract: Contract,
+    regeneration_brief: RegenerationBrief | None = None,
+    previous_test_plan: TestPlan | None = None,
+) -> str:
     contract_json = json.dumps(contract.model_dump(mode="json"), ensure_ascii=False, indent=2)
+    regeneration_brief_json = (
+        json.dumps(regeneration_brief.model_dump(mode="json"), ensure_ascii=False, indent=2)
+        if regeneration_brief is not None
+        else "<absent>"
+    )
+    previous_test_plan_json = (
+        json.dumps(previous_test_plan.model_dump(mode="json"), ensure_ascii=False, indent=2)
+        if previous_test_plan is not None
+        else "<absent>"
+    )
 
     return f"""
 Ты Test Planner. Твоя задача: по контракту составить структурированный black-box TestPlan.
@@ -185,9 +268,16 @@ def build_test_planner_prompt(*, contract: Contract) -> str:
 - input_setup должен быть исполнимым JSON-объектом;
 - expected_observable должен быть проверяемым машинно;
 - учитывай format output, compatibility с existing code и idempotency, если это следует из контракта.
+- если regeneration_brief присутствует, это повторная итерация: исправь required_changes, не повторяй do_not_repeat и не возвращай прежний нормализованный TestPlan без реальных изменений в проблемных местах.
 
 Contract:
 {contract_json}
+
+regeneration_brief:
+{regeneration_brief_json}
+
+previous_test_plan:
+{previous_test_plan_json}
 """.strip()
 
 
@@ -242,6 +332,8 @@ def build_coder_from_contract_prompt(
 - если mode=lowcode_binding, code должен быть одной JSON-строкой с top-level keys;
 - значения в этой JSON-строке должны быть Lua-блоками внутри строк: `lua{{return ...}}lua` или `lua{{...}}lua`;
 - если задача про дополнение существующего кода, сохрани совместимость с original_code и меняй только allowed_change_areas;
+- Lua runtime может использовать только `wf.vars`, `wf.initVariables`, `_utils` и стандартные Lua библиотеки;
+- никогда не ссылайся на `context.*` внутри Lua-кода: `original_code` доступен только backend как source metadata;
 - если retrieval hints помогают, укажи их в retrieval_refs;
 - не добавляй prose, markdown и внешние комментарии.
 
@@ -262,29 +354,42 @@ allowed_change_areas:
 def build_coder_from_repair_brief_prompt(
     *,
     repair_brief: RepairBrief,
+    contract: Contract | None,
     retrieval_hints: list[str],
     original_code: str,
     allowed_change_areas: list[str],
+    prior_execution_summaries: list[str] | None = None,
 ) -> str:
     brief_json = json.dumps(repair_brief.model_dump(mode="json"), ensure_ascii=False, indent=2)
+    contract_json = json.dumps(contract.model_dump(mode="json"), ensure_ascii=False, indent=2) if contract is not None else "<absent>"
     retrieval_json = json.dumps(retrieval_hints, ensure_ascii=False, indent=2)
     allowed_json = json.dumps(allowed_change_areas, ensure_ascii=False, indent=2)
+    prior_failures_json = json.dumps(prior_execution_summaries or [], ensure_ascii=False, indent=2)
 
     return f"""
 Ты Coder. Твоя задача: по RepairBrief сгенерировать исправленный CodeCandidate.
 Верни только JSON, который соответствует целевой схеме.
 
 Критические правила:
-- опирайся только на RepairBrief, original_code и retrieval hints;
+- опирайся на RepairBrief, Contract, original_code и retrieval hints;
 - исправляй только fix_targets и не нарушай do_not_change;
 - меняй только allowed_change_areas;
 - сохрани top-level interface existing code, если brief не разрешает менять его;
 - если mode=lowcode_binding, code должен быть одной JSON-строкой с Lua-блоками внутри строк;
 - interface_summary.output_binding_keys должен совпадать с реальными top-level keys кода;
+- Lua runtime может использовать только `wf.vars`, `wf.initVariables`, `_utils` и стандартные Lua библиотеки;
+- никогда не ссылайся на `context.*` внутри Lua-кода: `original_code` доступен только backend как source template;
 - укажи использованные retrieval hints в retrieval_refs.
+- это повторная repair-итерация: strategy_level задаёт уровень эскалации;
+- исправь именно fix_targets и observed_failures из RepairBrief;
+- не возвращай по существу тот же нормализованный candidate без реального изменения проблемного поведения;
+- используй prior_execution_summaries как краткую историю предыдущих неудачных попыток.
 
 RepairBrief:
 {brief_json}
+
+Contract:
+{contract_json}
 
 retrieval_hints:
 {retrieval_json}
@@ -294,6 +399,9 @@ original_code:
 
 allowed_change_areas:
 {allowed_json}
+
+prior_execution_summaries:
+{prior_failures_json}
 """.strip()
 
 
@@ -303,6 +411,7 @@ __all__ = [
     "JSON_REPAIR_PROMPT_TEMPLATE",
     "build_code_generation_prompt",
     "build_generate_endpoint_prompt",
+    "build_user_suggestions_prompt",
     "build_contract_builder_prompt",
     "build_contract_reviewer_prompt",
     "build_json_generation_prompt",

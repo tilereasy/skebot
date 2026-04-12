@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import re
 from datetime import datetime, timezone
@@ -18,6 +19,7 @@ from skebot_core.schemas import (
     AgentEventStatus,
     Contract,
     Priority,
+    RegenerationBrief,
     TestCaseKind,
     TestPlan,
     TestPlanCase,
@@ -75,9 +77,15 @@ class TestPlanner:
         self,
         contract: Contract,
         *,
+        regeneration_brief: RegenerationBrief | None = None,
         job_id: UUID | str | None = None,
     ) -> TestPlan:
-        prompt = build_test_planner_prompt(contract=contract)
+        previous_test_plan = self._previous_test_plan_from_brief(job_id, regeneration_brief)
+        prompt = build_test_planner_prompt(
+            contract=contract,
+            regeneration_brief=regeneration_brief,
+            previous_test_plan=previous_test_plan,
+        )
         try:
             draft = self._llm_adapter.generate_json(
                 prompt,
@@ -90,9 +98,9 @@ class TestPlanner:
             )
         except LLMAdapterError as exc:
             logger.warning("test_planner_fallback contract_id=%s error=%s", contract.contract_id, exc)
-            draft = TestPlanDraft()
+            draft = self._draft_from_test_plan(previous_test_plan) if previous_test_plan is not None else TestPlanDraft()
 
-        test_plan = self._normalize_test_plan(contract, draft, job_id)
+        test_plan = self._normalize_test_plan(contract, draft, regeneration_brief, job_id)
 
         if self._artifact_store is not None and job_id is not None:
             self._artifact_store.save_artifact(
@@ -111,10 +119,45 @@ class TestPlanner:
             )
         return test_plan
 
+    def _previous_test_plan_from_brief(
+        self,
+        job_id: UUID | str | None,
+        regeneration_brief: RegenerationBrief | None,
+    ) -> TestPlan | None:
+        if (
+            self._artifact_store is None
+            or job_id is None
+            or regeneration_brief is None
+            or regeneration_brief.target_artifact_type.value != "test_plan"
+        ):
+            return None
+        artifacts = self._artifact_store.list_job_artifacts(job_id, artifact_type=self._config.artifact_type)
+        for artifact in artifacts:
+            if artifact.version == regeneration_brief.target_artifact_version:
+                return TestPlan.model_validate(artifact.payload_json)
+        return None
+
+    def _draft_from_test_plan(self, test_plan: TestPlan) -> TestPlanDraft:
+        return TestPlanDraft(
+            cases=[
+                DraftPlanCase(
+                    title=case.title,
+                    kind=case.kind.value,
+                    purpose=case.purpose,
+                    input_setup=copy.deepcopy(case.input_setup),
+                    expected_observable=copy.deepcopy(case.expected_observable),
+                    oracle_type=case.oracle_type,
+                    priority=case.priority.value,
+                )
+                for case in test_plan.cases
+            ]
+        )
+
     def _normalize_test_plan(
         self,
         contract: Contract,
         draft: TestPlanDraft,
+        regeneration_brief: RegenerationBrief | None,
         job_id: UUID | str | None,
     ) -> TestPlan:
         task_type = self._task_type(contract)
@@ -134,6 +177,7 @@ class TestPlanner:
         cases = self._ensure_formatting_case(contract, cases, happy_setup, task_type)
         cases = self._ensure_compatibility_case(contract, cases, happy_setup)
         cases = self._ensure_idempotency_case(contract, cases, happy_setup)
+        cases = self._apply_regeneration_guidance(contract, cases, happy_setup, task_type, regeneration_brief)
 
         cases = self._dedupe_cases(cases)
         cases = self._assign_case_ids(cases)
@@ -149,6 +193,48 @@ class TestPlanner:
             },
             cases=cases,
         )
+
+    def _apply_regeneration_guidance(
+        self,
+        contract: Contract,
+        cases: list[TestPlanCase],
+        happy_setup: dict[str, Any],
+        task_type: str,
+        regeneration_brief: RegenerationBrief | None,
+    ) -> list[TestPlanCase]:
+        if regeneration_brief is None or regeneration_brief.target_artifact_type.value != "test_plan":
+            return cases
+
+        result = list(cases)
+        reason_codes = {item.casefold() for item in regeneration_brief.reason_codes}
+        findings_text = " ".join(
+            [
+                *regeneration_brief.missing_requirements,
+                *regeneration_brief.hallucinated_requirements,
+                *regeneration_brief.weakened_requirements,
+                *regeneration_brief.required_changes,
+            ]
+        ).casefold()
+
+        if ("missing_happy_path" in reason_codes or "happy" in findings_text) and not any(
+            case.kind == TestCaseKind.HAPPY for case in result
+        ):
+            result.append(self._build_happy_case(contract, happy_setup, task_type))
+
+        if ("missing_format_validation" in reason_codes or "format" in findings_text) and not any(
+            case.oracle_type == "format_validation" for case in result
+        ):
+            result = self._ensure_formatting_case(contract, result, happy_setup, task_type)
+
+        if ("missing_compatibility" in reason_codes or "compat" in findings_text) and not any(
+            case.oracle_type == "compatibility_validation" for case in result
+        ):
+            result = self._ensure_compatibility_case(contract, result, happy_setup)
+
+        if "missing_edge_cases" in reason_codes or "edge case" in findings_text:
+            result = self._ensure_edge_case_coverage(contract, result, happy_setup, task_type)
+
+        return result
 
     def _normalize_draft_case(
         self,
@@ -406,17 +492,39 @@ class TestPlanner:
     def _build_happy_input_setup(self, contract: Contract) -> dict[str, Any]:
         payload: dict[str, Any] = {}
         for input_item in contract.inputs:
-            self._set_path(payload, input_item.path, self._sample_value_for_input(input_item))
+            self._set_path(payload, input_item.path, self._sample_value_for_input(input_item, contract))
         return payload
 
-    def _sample_value_for_input(self, input_item) -> Any:
+    def _sample_value_for_input(self, input_item, contract: Contract) -> Any:
         path_tokens = self._tokenize(" ".join((input_item.name, input_item.path)))
         type_name = input_item.type
+        selection_fields = self._selection_fields(contract)
+        task_type = self._task_type(contract)
+        time_source_format = self._constraint_value(contract, "time_source_format:")
+        secondary_time_source_format = self._constraint_value(contract, "time_secondary_source_format:")
+        time_composition = self._constraint_value(contract, "time_composition:")
+        normalize_field = self._constraint_value(contract, "normalize_field:")
+        normalization_rule = self._constraint_value(contract, "normalization_rule:")
 
         if input_item.path == "context.existing_code":
-            output_key = "result"
-            return f'{{"{output_key}":"lua{{return 1}}lua"}}'
+            existing_keys = [item.name for item in contract.outputs] or ["result"]
+            payload = {existing_keys[0]: "lua{return tonumber('5')}lua"}
+            for key in existing_keys[1:]:
+                payload[key] = "lua{return tonumber('5')}lua"
+            return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         if type_name == "string":
+            if task_type == "time_conversion":
+                if time_composition == "compose_from_parts":
+                    if self._is_date_part_input(input_item, time_source_format, secondary_time_source_format):
+                        return "20231015"
+                    if self._is_time_part_input(input_item, time_source_format, secondary_time_source_format):
+                        return "153000"
+                if time_source_format == "iso8601":
+                    return "2023-10-15T15:30:00+00:00"
+                if time_source_format == "date_yyyymmdd":
+                    return "20231015"
+                if time_source_format == "time_hhmmss":
+                    return "153000"
             if any(token in path_tokens for token in ("email", "emails", "mail")):
                 return "user@example.com"
             if any(token in path_tokens for token in ("phone", "tel")):
@@ -425,6 +533,8 @@ class TestPlanner:
                 return "2026-04-11T12:00:00Z"
             return "sample-value"
         if type_name == "number":
+            if task_type == "time_conversion" and time_source_format == "epoch_seconds":
+                return 1697383800
             if any(token in path_tokens for token in ("timestamp", "time", "date", "created", "createdat", "updatedat")):
                 return 1710000000
             if any(token in path_tokens for token in ("counter", "count")):
@@ -439,10 +549,24 @@ class TestPlanner:
         if type_name.startswith("array<number>"):
             return [1, 2, 3]
         if type_name.startswith("array<object>"):
+            if selection_fields:
+                return [
+                    {**{field: index for index, field in enumerate(selection_fields, start=1)}, "extraField": "drop-me"},
+                    {**{field: index + 10 for index, field in enumerate(selection_fields, start=1)}, "extraField": "drop-me-too"},
+                ]
+            if task_type == "structure_transformation" and normalize_field and normalization_rule:
+                return [
+                    {normalize_field: [{"sku": "A"}, {"sku": "B"}], "id": "first"},
+                    {normalize_field: {"sku": "C"}, "id": "second"},
+                ]
             if any(token in path_tokens for token in ("user", "users")):
                 return [{"id": 1, "active": True}, {"id": 2, "active": False}]
             return [{"value": "first"}, {"value": "second"}]
         if type_name == "object":
+            if selection_fields:
+                return {**{field: index for index, field in enumerate(selection_fields, start=1)}, "extraField": "drop-me"}
+            if task_type == "structure_transformation" and normalize_field and normalization_rule:
+                return {normalize_field: {"sku": "C"}, "id": "single"}
             if any(token in path_tokens for token in ("profile",)):
                 return {"phone": "+79990000000"}
             if any(token in path_tokens for token in ("user",)):
@@ -475,18 +599,40 @@ class TestPlanner:
 
         if task_type == "extraction_value":
             return primary_value
+        if task_type == "field_projection":
+            fields = self._selection_fields(contract)
+            if fields:
+                return self._project_fields(primary_value, fields)
         if task_type == "filtering" and isinstance(primary_value, list):
             if "active" in output_name or "актив" in goal_text:
                 return [item for item in primary_value if isinstance(item, dict) and item.get("active")]
         if task_type == "structure_transformation" and isinstance(primary_value, list):
             if "domain" in output_name or "домен" in goal_text:
                 return [item.split("@", 1)[1] for item in primary_value if isinstance(item, str) and "@" in item]
+            normalize_field = self._constraint_value(contract, "normalize_field:")
+            normalization_rule = self._constraint_value(contract, "normalization_rule:")
+            if normalize_field and normalization_rule and normalization_rule.startswith("ensure_array_at_path:"):
+                return [
+                    {**item, normalize_field: self._ensure_array_value(item.get(normalize_field))}
+                    for item in primary_value
+                    if isinstance(item, dict)
+                ]
         if task_type == "time_conversion":
-            if isinstance(primary_value, (int, float)):
-                if contract.outputs[0].name == "isoTime" or "iso" in goal_text:
-                    return datetime.fromtimestamp(primary_value, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                if "unix" in output_name or "unix" in goal_text or "timestamp" in goal_text:
-                    return int(primary_value)
+            time_source_format = self._constraint_value(contract, "time_source_format:")
+            secondary_time_source_format = self._constraint_value(contract, "time_secondary_source_format:")
+            time_target_format = self._constraint_value(contract, "time_target_format:")
+            time_composition = self._constraint_value(contract, "time_composition:")
+            if time_composition == "compose_from_parts" and len(contract.inputs) >= 2 and time_target_format == "iso":
+                date_input, time_input = self._time_part_inputs(contract, time_source_format, secondary_time_source_format)
+                date_value = self._get_path(input_setup, date_input.path)
+                time_value = self._get_path(input_setup, time_input.path)
+                if date_value is None or time_value is None:
+                    return None
+                return self._compose_iso8601_from_parts(str(date_value), str(time_value))
+            if time_source_format == "epoch_seconds" and time_target_format == "iso" and isinstance(primary_value, (int, float)):
+                return datetime.fromtimestamp(primary_value, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if time_source_format == "iso8601" and time_target_format == "unix" and isinstance(primary_value, str):
+                return self._parse_iso8601_to_unix(primary_value)
         if task_type == "stateful_update" and isinstance(primary_value, (int, float)):
             return primary_value + 1
         if task_type == "aggregation" and isinstance(primary_value, list):
@@ -562,6 +708,14 @@ class TestPlanner:
                 "handling": "graceful_missing_input",
             }
         if any(token in lowered for token in ("пустой массив", "empty array", "nil", "null")):
+            if task_type in {"field_projection", "filtering", "structure_transformation"} and input_item.type.startswith("array<"):
+                return {
+                    "output_key": contract.outputs[0].name,
+                    "allowed": [[]],
+                    "task_type": task_type,
+                }
+            if task_type == "aggregation" and input_item.type.startswith("array<"):
+                return {"result": 0}
             return {
                 "output_key": contract.outputs[0].name,
                 "allowed": [None],
@@ -647,6 +801,84 @@ class TestPlanner:
     def _tokenize(self, text: str) -> list[str]:
         normalized = CAMEL_SPLIT_RE.sub(" ", text.replace("_", " ").replace("-", " ").replace(".", " "))
         return [token.casefold() for token in TOKEN_RE.findall(normalized)]
+
+    def _selection_fields(self, contract: Contract) -> list[str]:
+        for constraint in contract.constraints:
+            if constraint.startswith("selection_fields:"):
+                return [item for item in constraint.split(":", 1)[1].split("|") if item]
+        return []
+
+    def _constraint_value(self, contract: Contract, prefix: str) -> str | None:
+        for constraint in contract.constraints:
+            if constraint.startswith(prefix):
+                return constraint.split(":", 1)[1]
+        return None
+
+    def _project_fields(self, value: Any, fields: list[str]) -> Any:
+        if isinstance(value, list):
+            projected: list[Any] = []
+            for item in value:
+                if isinstance(item, dict):
+                    projected.append({field: item.get(field) for field in fields})
+            return projected
+        if isinstance(value, dict):
+            return {field: value.get(field) for field in fields}
+        return None
+
+    def _ensure_array_value(self, value: Any) -> list[Any]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            return [value]
+        return value
+
+    def _time_part_inputs(
+        self,
+        contract: Contract,
+        time_source_format: str | None,
+        secondary_time_source_format: str | None,
+    ):
+        _ = secondary_time_source_format
+        if len(contract.inputs) < 2:
+            return contract.inputs[0], contract.inputs[0]
+        first, second = contract.inputs[0], contract.inputs[1]
+        if time_source_format == "date_plus_time_parts":
+            if self._is_date_part_input(first, time_source_format, secondary_time_source_format) and self._is_time_part_input(second, time_source_format, secondary_time_source_format):
+                return first, second
+            if self._is_time_part_input(first, time_source_format, secondary_time_source_format) and self._is_date_part_input(second, time_source_format, secondary_time_source_format):
+                return second, first
+        return first, second
+
+    def _is_date_part_input(self, input_item, time_source_format: str | None, secondary_time_source_format: str | None) -> bool:
+        _ = secondary_time_source_format
+        tokens = set(self._tokenize(input_item.path))
+        return time_source_format == "date_plus_time_parts" and bool({"date", "datum"} & tokens)
+
+    def _is_time_part_input(self, input_item, time_source_format: str | None, secondary_time_source_format: str | None) -> bool:
+        _ = secondary_time_source_format
+        tokens = set(self._tokenize(input_item.path))
+        return time_source_format == "date_plus_time_parts" and "time" in tokens
+
+    def _compose_iso8601_from_parts(self, date_text: str, time_text: str) -> str:
+        def safe_sub(value: str, start: int, finish: int, fallback: str) -> str:
+            end_index = min(finish, len(value))
+            fragment = value[start - 1 : end_index]
+            return fragment or fallback
+
+        year = safe_sub(date_text, 1, 4, "0000")
+        month = safe_sub(date_text, 5, 6, "00")
+        day = safe_sub(date_text, 7, 8, "00")
+        hour = safe_sub(time_text, 1, 2, "00")
+        minute = safe_sub(time_text, 3, 4, "00")
+        second = safe_sub(time_text, 5, 6, "00")
+        return f"{year}-{month}-{day}T{hour}:{minute}:{second}.00000Z"
+
+    def _parse_iso8601_to_unix(self, value: str) -> int | None:
+        try:
+            normalized = value.replace("Z", "+00:00")
+            return int(datetime.fromisoformat(normalized).timestamp())
+        except ValueError:
+            return None
 
 
 __all__ = [

@@ -36,6 +36,7 @@ TOKEN_RE = re.compile(r"[A-Za-zА-Яа-я0-9]+")
 CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 STATEMENT_START_RE = re.compile(r"^(local\b|if\b|for\b|while\b|repeat\b|function\b|do\b)")
 ASSIGNMENT_START_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_\\.]*\s*=")
+INVALID_LUA_SENTINEL_RE = re.compile(r"\bNone\b")
 
 
 class CoderConfig(BaseModel):
@@ -105,8 +106,19 @@ class Coder:
                     json_retries=self._config.default_json_retries,
                 ),
             )
+            if self._task_type(contract) == "code_extension" and self._contains_forbidden_runtime_context(draft.code):
+                raise ValueError("code_extension candidate must not reference context.* inside runtime Lua")
+            if self._contains_invalid_lua_sentinels(draft.code):
+                raise ValueError("candidate contains non-Lua sentinel values")
         except LLMAdapterError as exc:
             logger.warning("coder_contract_fallback contract_id=%s error=%s", contract.contract_id, exc)
+            draft = CodeCandidateDraft(
+                code=self._heuristic_code_from_contract(contract, edit_context),
+                interface_summary=InterfaceSummary(output_binding_keys=self._target_output_keys(contract, edit_context)),
+                retrieval_refs=retrieval_hints,
+            )
+        except ValueError as exc:
+            logger.warning("coder_contract_runtime_guard contract_id=%s error=%s", contract.contract_id, exc)
             draft = CodeCandidateDraft(
                 code=self._heuristic_code_from_contract(contract, edit_context),
                 interface_summary=InterfaceSummary(output_binding_keys=self._target_output_keys(contract, edit_context)),
@@ -138,6 +150,7 @@ class Coder:
         self,
         repair_brief: RepairBrief,
         *,
+        contract: Contract | None = None,
         retrieval_hints: list[str] | None = None,
         edit_context: CodeEditContext,
         job_id: UUID | str | None = None,
@@ -148,9 +161,11 @@ class Coder:
 
         prompt = build_coder_from_repair_brief_prompt(
             repair_brief=repair_brief,
+            contract=contract,
             retrieval_hints=retrieval_hints,
             original_code=edit_context.original_code,
             allowed_change_areas=edit_context.allowed_change_areas,
+            prior_execution_summaries=repair_brief.observed_failures,
         )
         try:
             draft = self._llm_adapter.generate_json(
@@ -162,12 +177,29 @@ class Coder:
                     json_retries=self._config.default_json_retries,
                 ),
             )
+            if contract is not None and self._task_type(contract) == "code_extension" and self._contains_forbidden_runtime_context(draft.code):
+                raise ValueError("repair candidate must not reference context.* inside runtime Lua")
+            if self._contains_invalid_lua_sentinels(draft.code):
+                raise ValueError("repair candidate contains non-Lua sentinel values")
         except LLMAdapterError as exc:
             logger.warning("coder_repair_fallback repair_brief_id=%s error=%s", repair_brief.repair_brief_id, exc)
             draft = CodeCandidateDraft(
-                code=self._heuristic_code_from_repair_brief(repair_brief, edit_context),
+                code=self._syntax_safe_repair_fallback(repair_brief, edit_context, contract),
                 interface_summary=InterfaceSummary(
-                    output_binding_keys=self._output_keys_from_original_code(edit_context.original_code) or ["result"]
+                    output_binding_keys=self._target_output_keys(contract, edit_context)
+                    if contract is not None
+                    else (self._output_keys_from_original_code(edit_context.original_code) or ["result"])
+                ),
+                retrieval_refs=retrieval_hints,
+            )
+        except ValueError as exc:
+            logger.warning("coder_repair_runtime_guard repair_brief_id=%s error=%s", repair_brief.repair_brief_id, exc)
+            draft = CodeCandidateDraft(
+                code=self._syntax_safe_repair_fallback(repair_brief, edit_context, contract),
+                interface_summary=InterfaceSummary(
+                    output_binding_keys=self._target_output_keys(contract, edit_context)
+                    if contract is not None
+                    else (self._output_keys_from_original_code(edit_context.original_code) or ["result"])
                 ),
                 retrieval_refs=retrieval_hints,
             )
@@ -180,9 +212,23 @@ class Coder:
             contract_id=repair_brief.contract_id,
             mode=TaskMode.LOWCODE_BINDING,
             created_from=CodeCandidateSource.REPAIR_BRIEF,
-            target_output_keys=self._output_keys_from_original_code(edit_context.original_code) or ["result"],
+            target_output_keys=(
+                self._target_output_keys(contract, edit_context)
+                if contract is not None
+                else (self._output_keys_from_original_code(edit_context.original_code) or ["result"])
+            ),
             lua_shape=self._shape_from_original_code(edit_context.original_code),
             job_id=job_id,
+        )
+        candidate = candidate.model_copy(
+            update={
+                "no_repair_applied": self._is_noop_repair(
+                    candidate.code,
+                    edit_context.original_code,
+                    candidate.interface_summary.output_binding_keys,
+                    self._shape_from_original_code(edit_context.original_code),
+                )
+            }
         )
         self._persist_candidate(
             candidate,
@@ -210,15 +256,18 @@ class Coder:
         payload_map = self._normalize_code_payload(code, target_output_keys, lua_shape)
         output_keys = list(payload_map.keys())
         retrieval = self._dedupe([item for item in retrieval_refs if item.strip()] + retrieval_hints)
+        resolved_output_keys = output_keys
+        if interface_summary is not None:
+            candidate_keys = list(interface_summary.output_binding_keys)
+            if sorted(candidate_keys) == sorted(output_keys):
+                resolved_output_keys = candidate_keys
 
         return CodeCandidate(
             code_candidate_id=uuid4(),
             contract_id=contract_id,
             version=self._resolve_candidate_version(job_id),
             mode=mode,
-            interface_summary=InterfaceSummary(
-                output_binding_keys=interface_summary.output_binding_keys if interface_summary else output_keys
-            ),
+            interface_summary=InterfaceSummary(output_binding_keys=resolved_output_keys),
             code=json.dumps(payload_map, ensure_ascii=False, separators=(",", ":")),
             retrieval_refs=retrieval,
             created_from=created_from,
@@ -320,12 +369,15 @@ class Coder:
         edit_context: CodeEditContext | None,
     ) -> str:
         task_type = self._task_type(contract)
-        lua_shape = self._lua_shape(contract)
-        output_key = self._target_output_keys(contract, edit_context)[0]
+        target_output_keys = self._target_output_keys(contract, edit_context)
+        output_key = target_output_keys[0]
 
-        if task_type == "code_extension" and edit_context is not None:
-            return edit_context.original_code
-
+        if task_type == "field_projection":
+            return self._render_lowcode_payload(
+                output_key,
+                self._build_field_projection_lua(contract),
+                "statement_block",
+            )
         if task_type == "filtering":
             return self._render_lowcode_payload(
                 output_key,
@@ -342,7 +394,7 @@ class Coder:
             return self._render_lowcode_payload(
                 output_key,
                 self._build_time_conversion_lua(contract),
-                lua_shape,
+                "statement_block",
             )
         if task_type == "stateful_update":
             return self._render_lowcode_payload(
@@ -350,34 +402,90 @@ class Coder:
                 self._build_stateful_update_lua(contract),
                 "statement_block",
             )
+        if task_type == "code_extension" and edit_context is not None:
+            return self._render_lowcode_payload_map(self._build_code_extension_payload(contract, edit_context))
         if task_type == "aggregation":
             return self._render_lowcode_payload(
                 output_key,
                 self._build_aggregation_lua(contract),
-                lua_shape,
+                self._lua_shape(contract),
             )
         return self._render_lowcode_payload(
             output_key,
             self._build_extraction_lua(contract),
-            lua_shape,
+            self._lua_shape(contract),
         )
 
     def _heuristic_code_from_repair_brief(
         self,
         repair_brief: RepairBrief,
         edit_context: CodeEditContext,
+        contract: Contract | None,
     ) -> str:
         original = edit_context.original_code
         output_keys = self._output_keys_from_original_code(original) or ["result"]
         primary_path = self._first_runtime_path(original)
-        if primary_path is None:
+        if primary_path is None and contract is None:
             return original
 
         lower_targets = " ".join(repair_brief.fix_targets + repair_brief.observed_failures).casefold()
-        if any(token in lower_targets for token in ("пуст", "nil", "отсутств", "missing")):
+        if contract is not None and (
+            repair_brief.suggested_strategy in {
+                "deterministic_rebuild_from_contract",
+                "project_selected_fields",
+                "adjust_transformation_logic",
+                "repair_code_logic",
+                "normalize_output_shape",
+                "rebuild_from_contract",
+            }
+            or self._task_type(contract) in {"field_projection", "time_conversion", "structure_transformation", "filtering"}
+        ):
+            body, shape = self._heuristic_body_from_contract(contract)
+            return self._render_lowcode_payload(output_keys[0], body, shape)
+        if repair_brief.suggested_strategy == "guard_missing_input" or any(
+            token in lower_targets for token in ("пуст", "nil", "отсутств", "missing")
+        ):
+            if contract is not None and self._task_type(contract) in {"field_projection", "time_conversion", "structure_transformation", "filtering"}:
+                body, shape = self._heuristic_body_from_contract(contract)
+                return self._render_lowcode_payload(output_keys[0], body, shape)
             body = self._guarded_access_body(primary_path, original)
             return self._render_lowcode_payload(output_keys[0], body, self._shape_from_original_code(original))
         return original
+
+    def _syntax_safe_repair_fallback(
+        self,
+        repair_brief: RepairBrief,
+        edit_context: CodeEditContext,
+        contract: Contract | None,
+    ) -> str:
+        _ = repair_brief
+        target_output_keys = (
+            self._target_output_keys(contract, edit_context)
+            if contract is not None
+            else (self._output_keys_from_original_code(edit_context.original_code) or ["result"])
+        )
+        lua_shape = (
+            self._lua_shape(contract)
+            if contract is not None
+            else self._shape_from_original_code(edit_context.original_code)
+        )
+        sanitized = edit_context.original_code.replace("None", "nil")
+        payload = self._normalize_code_payload(sanitized, target_output_keys, lua_shape)
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    def _is_noop_repair(
+        self,
+        candidate_code: str,
+        original_code: str,
+        target_output_keys: list[str],
+        lua_shape: Literal["return_expression", "statement_block"],
+    ) -> bool:
+        try:
+            candidate_payload = self._normalize_code_payload(candidate_code, target_output_keys, lua_shape)
+            original_payload = self._normalize_code_payload(original_code, target_output_keys, lua_shape)
+        except Exception:
+            return candidate_code.strip() == original_code.strip()
+        return candidate_payload == original_payload
 
     def _build_extraction_lua(self, contract: Contract) -> str:
         input_item = contract.inputs[0]
@@ -411,9 +519,140 @@ class Coder:
             ]
         )
 
+    def _build_field_projection_lua(self, contract: Contract) -> str:
+        input_item = contract.inputs[0]
+        source = input_item.path
+        fields = self._selection_fields(contract)
+        if not fields:
+            return self._build_extraction_lua(contract)
+        if input_item.type.startswith("array<"):
+            lines = [
+                f"local source = {source}",
+                "if source == nil then return nil end",
+                "if type(source) ~= 'table' then return nil end",
+                "local result = _utils.array.new()",
+                "for i = 1, #source do",
+                "  local item = source[i]",
+                "  if type(item) == 'table' then",
+                "    local projected = {}",
+            ]
+            for field in fields:
+                lines.append(f"    projected[{field!r}] = item[{field!r}]")
+            lines.extend(
+                [
+                    "    result[#result + 1] = projected",
+                    "  end",
+                    "end",
+                    "_utils.array.markAsArray(result)",
+                    "return result",
+                ]
+            )
+            return "\n".join(lines)
+        lines = [
+            f"local source = {source}",
+            "if source == nil then return nil end",
+            "if type(source) ~= 'table' then return nil end",
+            "local result = {}",
+        ]
+        for field in fields:
+            lines.append(f"result[{field!r}] = source[{field!r}]")
+        lines.append("return result")
+        return "\n".join(lines)
+
     def _build_transformation_lua(self, contract: Contract) -> str:
         input_item = contract.inputs[0]
         source = input_item.path
+        normalize_field = self._constraint_value(contract, "normalize_field:")
+        normalization_rule = self._constraint_value(contract, "normalization_rule:")
+        mutation_mode = self._constraint_value(contract, "mutation_mode:")
+        if normalize_field and normalization_rule and normalization_rule.startswith("ensure_array_at_path:"):
+            ensure_field = normalize_field
+            if input_item.type.startswith("array<object>"):
+                return "\n".join(
+                    [
+                        "local function ensure_array(value)",
+                        "  if value == nil then",
+                        "    local arr = _utils.array.new()",
+                        "    _utils.array.markAsArray(arr)",
+                        "    return arr",
+                        "  end",
+                        "  if type(value) ~= 'table' then",
+                        "    local arr = _utils.array.new()",
+                        "    arr[1] = value",
+                        "    _utils.array.markAsArray(arr)",
+                        "    return arr",
+                        "  end",
+                        "  local is_array = true",
+                        "  for key, _ in pairs(value) do",
+                        "    if type(key) ~= 'number' or math.floor(key) ~= key then",
+                        "      is_array = false",
+                        "      break",
+                        "    end",
+                        "  end",
+                        "  if is_array then",
+                        "    _utils.array.markAsArray(value)",
+                        "    return value",
+                        "  end",
+                        "  local arr = _utils.array.new()",
+                        f"  arr[1] = value",
+                        "  _utils.array.markAsArray(arr)",
+                        "  return arr",
+                        "end",
+                        f"local source = {source}",
+                        "if source == nil then return nil end",
+                        "if type(source) ~= 'table' then return nil end",
+                        "for index = 1, #source do",
+                        "  local item = source[index]",
+                        "  if type(item) == 'table' then",
+                        f"    item[{ensure_field!r}] = ensure_array(item[{ensure_field!r}])",
+                        "  end",
+                        "end",
+                        "_utils.array.markAsArray(source)",
+                        "return source",
+                    ]
+                )
+            if mutation_mode == "return_transformed_copy":
+                return "\n".join(
+                    [
+                        "local function ensure_array(value)",
+                        "  if value == nil then",
+                        "    local arr = _utils.array.new()",
+                        "    _utils.array.markAsArray(arr)",
+                        "    return arr",
+                        "  end",
+                        "  if type(value) ~= 'table' then",
+                        "    local arr = _utils.array.new()",
+                        "    arr[1] = value",
+                        "    _utils.array.markAsArray(arr)",
+                        "    return arr",
+                        "  end",
+                        "  local is_array = true",
+                        "  for key, _ in pairs(value) do",
+                        "    if type(key) ~= 'number' or math.floor(key) ~= key then",
+                        "      is_array = false",
+                        "      break",
+                        "    end",
+                        "  end",
+                        "  if is_array then",
+                        "    _utils.array.markAsArray(value)",
+                        "    return value",
+                        "  end",
+                        "  local arr = _utils.array.new()",
+                        "  arr[1] = value",
+                        "  _utils.array.markAsArray(arr)",
+                        "  return arr",
+                        "end",
+                        f"local source = {source}",
+                        "if source == nil then return nil end",
+                        "if type(source) ~= 'table' then return nil end",
+                        "local result = {}",
+                        "for key, value in pairs(source) do",
+                        "  result[key] = value",
+                        "end",
+                        f"result[{ensure_field!r}] = ensure_array(source[{ensure_field!r}])",
+                        "return result",
+                    ]
+                )
         output_name = contract.outputs[0].name.casefold()
         if "domain" in output_name or "домен" in contract.goal.casefold():
             return "\n".join(
@@ -435,16 +674,94 @@ class Coder:
         return self._build_filtering_lua(contract)
 
     def _build_time_conversion_lua(self, contract: Contract) -> str:
+        source_format = self._constraint_value(contract, "time_source_format:")
+        secondary_source_format = self._constraint_value(contract, "time_secondary_source_format:")
+        target_format = self._constraint_value(contract, "time_target_format:")
+        composition = self._constraint_value(contract, "time_composition:")
+
+        if composition == "compose_from_parts" and len(contract.inputs) >= 2 and target_format == "iso":
+            date_input, time_input = self._time_part_inputs(contract, source_format, secondary_source_format)
+            return "\n".join(
+                [
+                    f"local date_value = {date_input.path}",
+                    f"local time_value = {time_input.path}",
+                    "if date_value == nil or time_value == nil then return nil end",
+                    "local date_text = tostring(date_value)",
+                    "local time_text = tostring(time_value)",
+                    "local function safe_sub(text, start_index, finish_index, fallback)",
+                    "  local slice = string.sub(text, start_index, math.min(finish_index, #text))",
+                    "  return slice ~= '' and slice or fallback",
+                    "end",
+                    "local year = safe_sub(date_text, 1, 4, '0000')",
+                    "local month = safe_sub(date_text, 5, 6, '00')",
+                    "local day = safe_sub(date_text, 7, 8, '00')",
+                    "local hour = safe_sub(time_text, 1, 2, '00')",
+                    "local minute = safe_sub(time_text, 3, 4, '00')",
+                    "local second = safe_sub(time_text, 5, 6, '00')",
+                    "return string.format('%s-%s-%sT%s:%s:%s.00000Z', year, month, day, hour, minute, second)",
+                ]
+            )
+
         input_item = contract.inputs[0]
         path = input_item.path
-        output_name = contract.outputs[0].name.casefold()
-        goal_text = contract.goal.casefold()
-        if "iso" in output_name or "iso" in goal_text:
+        if source_format == "epoch_seconds" and target_format == "iso":
             return "\n".join(
                 [
                     f"local value = {path}",
                     "if type(value) ~= 'number' then return nil end",
                     "return os.date('!%Y-%m-%dT%H:%M:%SZ', value)",
+                ]
+            )
+        if source_format == "iso8601" and target_format == "unix":
+            return "\n".join(
+                [
+                    f"local iso_time = {path}",
+                    "local days_in_month = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}",
+                    "if type(iso_time) ~= 'string' or not iso_time:match('^%d%d%d%d%-%d%d%-%d%dT') then return nil end",
+                    "local function is_leap_year(year)",
+                    "  return (year % 4 == 0 and year % 100 ~= 0) or (year % 400 == 0)",
+                    "end",
+                    "local function days_since_epoch(year, month, day)",
+                    "  local days = 0",
+                    "  for y = 1970, year - 1 do",
+                    "    days = days + (is_leap_year(y) and 366 or 365)",
+                    "  end",
+                    "  for m = 1, month - 1 do",
+                    "    days = days + days_in_month[m]",
+                    "    if m == 2 and is_leap_year(year) then",
+                    "      days = days + 1",
+                    "    end",
+                    "  end",
+                    "  return days + (day - 1)",
+                    "end",
+                    "local function parse_iso8601_to_epoch(iso_str)",
+                    "  local year, month, day, hour, min, sec, ms = iso_str:match('^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)%.(%d+)Z$')",
+                    "  local offset_sign, offset_hour, offset_min = '+', '00', '00'",
+                    "  if not year then",
+                    "    year, month, day, hour, min, sec, offset_sign, offset_hour, offset_min = iso_str:match('^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)([+-])(%d+):(%d+)$')",
+                    "    ms = 0",
+                    "  end",
+                    "  if not year then",
+                    "    year, month, day, hour, min, sec = iso_str:match('^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)Z$')",
+                    "    offset_sign, offset_hour, offset_min, ms = '+', '00', '00', 0",
+                    "  end",
+                    "  if not year then",
+                    "    year, month, day, hour, min, sec, ms, offset_sign, offset_hour, offset_min = iso_str:match('^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)%.(%d+)([+-])(%d+):(%d+)$')",
+                    "  end",
+                    "  if not year then return nil end",
+                    "  year = tonumber(year); month = tonumber(month); day = tonumber(day)",
+                    "  hour = tonumber(hour); min = tonumber(min); sec = tonumber(sec)",
+                    "  offset_hour = tonumber(offset_hour) or 0",
+                    "  offset_min = tonumber(offset_min) or 0",
+                    "  local total_days = days_since_epoch(year, month, day)",
+                    "  local total_seconds = total_days * 86400 + hour * 3600 + min * 60 + sec",
+                    "  local offset_seconds = offset_hour * 3600 + offset_min * 60",
+                    "  if offset_sign == '-' then",
+                    "    offset_seconds = -offset_seconds",
+                    "  end",
+                    "  return total_seconds - offset_seconds",
+                    "end",
+                    "return parse_iso8601_to_epoch(iso_time)",
                 ]
             )
         return f"return {path}"
@@ -495,6 +812,25 @@ class Coder:
             ]
         )
 
+    def _heuristic_body_from_contract(
+        self,
+        contract: Contract,
+    ) -> tuple[str, Literal["return_expression", "statement_block"]]:
+        task_type = self._task_type(contract)
+        if task_type == "field_projection":
+            return self._build_field_projection_lua(contract), "statement_block"
+        if task_type == "filtering":
+            return self._build_filtering_lua(contract), "statement_block"
+        if task_type == "structure_transformation":
+            return self._build_transformation_lua(contract), "statement_block"
+        if task_type == "time_conversion":
+            return self._build_time_conversion_lua(contract), "statement_block"
+        if task_type == "stateful_update":
+            return self._build_stateful_update_lua(contract), "statement_block"
+        if task_type == "aggregation":
+            return self._build_aggregation_lua(contract), self._lua_shape(contract)
+        return self._build_extraction_lua(contract), self._lua_shape(contract)
+
     def _task_type(self, contract: Contract) -> str:
         for constraint in contract.constraints:
             if constraint.startswith("task_type:"):
@@ -514,11 +850,16 @@ class Coder:
         contract: Contract,
         edit_context: CodeEditContext | None,
     ) -> list[str]:
+        contract_keys = [item.name for item in contract.outputs]
         if edit_context is not None:
             existing = self._output_keys_from_original_code(edit_context.original_code)
             if existing:
-                return existing
-        return [item.name for item in contract.outputs]
+                merged = list(existing)
+                for key in contract_keys:
+                    if key not in merged:
+                        merged.append(key)
+                return merged
+        return contract_keys
 
     def _output_keys_from_original_code(self, original_code: str) -> list[str]:
         try:
@@ -557,6 +898,12 @@ class Coder:
             separators=(",", ":"),
         )
 
+    def _render_lowcode_payload_map(
+        self,
+        payload: dict[str, str],
+    ) -> str:
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
     def _resolve_candidate_version(self, job_id: UUID | str | None) -> int:
         if self._artifact_store is None or job_id is None:
             return 1
@@ -575,6 +922,128 @@ class Coder:
     def _tokenize(self, text: str) -> list[str]:
         normalized = CAMEL_SPLIT_RE.sub(" ", text.replace("_", " ").replace("-", " ").replace(".", " "))
         return [token.casefold() for token in TOKEN_RE.findall(normalized)]
+
+    def _selection_fields(self, contract: Contract) -> list[str]:
+        for constraint in contract.constraints:
+            if constraint.startswith("selection_fields:"):
+                return [item for item in constraint.split(":", 1)[1].split("|") if item]
+        return []
+
+    def _constraint_value(self, contract: Contract, prefix: str) -> str | None:
+        for constraint in contract.constraints:
+            if constraint.startswith(prefix):
+                return constraint.split(":", 1)[1]
+        return None
+
+    def _time_part_inputs(
+        self,
+        contract: Contract,
+        source_format: str | None,
+        secondary_source_format: str | None,
+    ) -> tuple[Any, Any]:
+        _ = secondary_source_format
+        if len(contract.inputs) < 2:
+            return contract.inputs[0], contract.inputs[0]
+        first, second = contract.inputs[0], contract.inputs[1]
+        first_tokens = set(self._tokenize(first.path))
+        second_tokens = set(self._tokenize(second.path))
+        if source_format == "date_plus_time_parts":
+            if {"date", "datum"} & first_tokens and {"time"} & second_tokens:
+                return first, second
+            if {"time"} & first_tokens and {"date", "datum"} & second_tokens:
+                return second, first
+        return first, second
+
+    def _build_code_extension_payload(
+        self,
+        contract: Contract,
+        edit_context: CodeEditContext,
+    ) -> dict[str, str]:
+        try:
+            original_map = json.loads(edit_context.original_code)
+        except json.JSONDecodeError:
+            original_map = {}
+        if not isinstance(original_map, dict):
+            original_map = {}
+        payload = {str(key): str(value) for key, value in original_map.items()}
+        existing_keys = list(payload.keys())
+        for output in contract.outputs:
+            if output.name in payload:
+                continue
+            derived = self._derive_extension_binding(contract, output.name, payload, existing_keys)
+            if derived is not None:
+                payload[output.name] = derived
+        return payload or {"result": self._ensure_lua_wrapper("return nil", "return_expression")}
+
+    def _derive_extension_binding(
+        self,
+        contract: Contract,
+        output_name: str,
+        payload: dict[str, str],
+        existing_keys: list[str],
+    ) -> str | None:
+        runtime_inputs = [item for item in contract.inputs if item.path != "context.existing_code"]
+        source_expression = None
+        if runtime_inputs:
+            source_expression = runtime_inputs[0].path
+        elif existing_keys:
+            source_expression = self._extract_expression_from_binding(payload.get(existing_keys[0], ""))
+        if not source_expression:
+            return None
+
+        instruction_tokens = set(self._tokenize(" ".join([output_name, contract.goal, *contract.expected_behavior])))
+        if self._contains_token_stem(instruction_tokens, "squar", "квадрат"):
+            return self._ensure_lua_wrapper(
+                "\n".join(
+                    [
+                        f"local value = {source_expression}",
+                        "if type(value) ~= 'number' then return nil end",
+                        "return value * value",
+                    ]
+                ),
+                "statement_block",
+            )
+        if self._contains_token_stem(instruction_tokens, "double", "удво"):
+            return self._ensure_lua_wrapper(
+                "\n".join(
+                    [
+                        f"local value = {source_expression}",
+                        "if type(value) ~= 'number' then return nil end",
+                        "return value * 2",
+                    ]
+                ),
+                "statement_block",
+            )
+        return self._ensure_lua_wrapper(f"return {source_expression}", "return_expression")
+
+    def _extract_expression_from_binding(self, binding: str) -> str | None:
+        stripped = binding.strip()
+        if stripped.startswith("lua{") and stripped.endswith("}lua"):
+            stripped = stripped[4:-4].strip()
+        if stripped.startswith("return "):
+            return stripped[len("return ") :].strip()
+        return None
+
+    def _contains_forbidden_runtime_context(self, code: str) -> bool:
+        try:
+            payload = json.loads(code)
+        except json.JSONDecodeError:
+            return "context." in code
+        if not isinstance(payload, dict):
+            return "context." in code
+        return any("context." in str(value) for value in payload.values())
+
+    def _contains_invalid_lua_sentinels(self, code: str) -> bool:
+        try:
+            payload = json.loads(code)
+        except json.JSONDecodeError:
+            return INVALID_LUA_SENTINEL_RE.search(code) is not None
+        if not isinstance(payload, dict):
+            return INVALID_LUA_SENTINEL_RE.search(code) is not None
+        return any(INVALID_LUA_SENTINEL_RE.search(str(value)) is not None for value in payload.values())
+
+    def _contains_token_stem(self, tokens: set[str] | list[str], *stems: str) -> bool:
+        return any(any(token.startswith(stem) for stem in stems) for token in tokens)
 
     def _dedupe(self, values: list[str]) -> list[str]:
         result: list[str] = []

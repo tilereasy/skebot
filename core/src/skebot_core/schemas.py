@@ -182,6 +182,7 @@ CODE_CANDIDATE_EXAMPLE = {
     "code": '{"lastEmail":"lua{return wf.vars.emails[#wf.vars.emails]}lua"}',
     "retrieval_refs": ["template:last-array-element"],
     "created_from": "contract",
+    "no_repair_applied": False,
 }
 
 EXECUTION_RESULT_EXAMPLE = {
@@ -220,6 +221,14 @@ REPAIR_BRIEF_EXAMPLE = {
     "execution_id": "913f0f63-e15f-46e7-87d8-0c29a59e9340",
     "suspected_root_cause": "code",
     "confidence": 0.83,
+    "artifact_fingerprint": "code:json_lua_binding:lastEmail:return wf.vars.emails[#wf.vars.emails]",
+    "failure_fingerprint": "attempt to index a nil value | result empty string instead of nil",
+    "strategy_level": 1,
+    "failure_kinds": ["runtime_error", "assertion_failure"],
+    "affected_case_ids": ["TP-004", "TP-005"],
+    "affected_output_keys": ["lastEmail"],
+    "suspected_input_paths": ["wf.vars.emails"],
+    "suggested_strategy": "guard_missing_input",
     "observed_failures": [
         "TP-004: nil access on missing field",
         "TP-005: empty string returned instead of nil",
@@ -234,6 +243,57 @@ REPAIR_BRIEF_EXAMPLE = {
     ],
     "can_be_solved_without_user": True,
     "clarification_questions": [],
+}
+
+REGENERATION_BRIEF_EXAMPLE = {
+    "regeneration_brief_id": "3f9f8fdf-4e57-43fe-8d6e-d4e5a5a4c2bc",
+    "version": 1,
+    "target_artifact_type": "contract",
+    "target_artifact_version": 1,
+    "source_stage": "contract_review",
+    "trigger_review_id": "3539d4ef-64eb-4e80-b9ba-a3314f77b00d",
+    "reason_codes": ["vague_input_name"],
+    "missing_requirements": [],
+    "hallucinated_requirements": [],
+    "weakened_requirements": ["Input wf.vars.RESTbody.result использует туманное имя 'result'."],
+    "clarification_questions": [],
+    "artifact_fingerprint": "contract:wf.vars.RESTbody.result:result",
+    "review_fingerprint": "contract:regenerate:vague_input_name",
+    "strategy_level": 1,
+    "required_changes": ["Заменить vague input.name на детерминированный alias, выведенный из точного path."],
+    "do_not_repeat": ["Не использовать имена result/value/data для inputs и outputs, если есть точный runtime path."],
+}
+
+USER_SUGGESTIONS_DRAFT_EXAMPLE = {
+    "summary": "Нужны дополнительные уточнения по желаемому результату.",
+    "needs_user_input": True,
+    "questions": [
+        "Нужно ли сохранять исходную структуру объекта или вернуть только вычисленное значение?",
+        "Как обрабатывать пустой вход: вернуть nil, пустой массив или не создавать поле?",
+    ],
+    "suggestions": [
+        "Добавьте пример ожидаемого результата для happy path.",
+        "Если есть важные edge cases, перечислите их явно в постановке.",
+    ],
+}
+
+USER_SUGGESTIONS_ARTIFACT_EXAMPLE = {
+    "suggestion_id": "1cc83f79-bb17-4a7b-b083-f2e8ef16e947",
+    "version": 1,
+    "current_stage": "user_clarification",
+    "trigger_status": "waiting_user_clarification",
+    "trigger_stop_reason": "waiting_user_clarification",
+    "source": "llm",
+    "summary": "Нужны дополнительные уточнения по желаемому результату.",
+    "needs_user_input": True,
+    "questions": [
+        "Нужно ли сохранять исходную структуру объекта или вернуть только вычисленное значение?",
+        "Как обрабатывать пустой вход: вернуть nil, пустой массив или не создавать поле?",
+    ],
+    "suggestions": [
+        "Добавьте пример ожидаемого результата для happy path.",
+        "Если есть важные edge cases, перечислите их явно в постановке.",
+    ],
 }
 
 CLARIFICATION_REQUEST_EXAMPLE = {
@@ -650,6 +710,7 @@ class CodeCandidate(SchemaModel):
     code: NonEmptyString
     retrieval_refs: list[NonEmptyString] = Field(default_factory=list)
     created_from: CodeCandidateSource
+    no_repair_applied: bool = False
 
 
 class RuntimeErrorEntry(SchemaModel):
@@ -714,6 +775,14 @@ class RepairBrief(SchemaModel):
     execution_id: UUID
     suspected_root_cause: RootCause
     confidence: float = Field(ge=0.0, le=1.0)
+    artifact_fingerprint: NonEmptyString
+    failure_fingerprint: NonEmptyString
+    strategy_level: PositiveInt = 1
+    failure_kinds: list[NonEmptyString] = Field(min_length=1)
+    affected_case_ids: list[NonEmptyString] = Field(default_factory=list)
+    affected_output_keys: list[NonEmptyString] = Field(default_factory=list)
+    suspected_input_paths: list[NonEmptyString] = Field(default_factory=list)
+    suggested_strategy: NonEmptyString
     observed_failures: list[NonEmptyString] = Field(min_length=1)
     fix_targets: list[NonEmptyString] = Field(min_length=1)
     do_not_change: list[NonEmptyString] = Field(default_factory=list)
@@ -733,6 +802,81 @@ class RepairBrief(SchemaModel):
             raise ValueError(
                 "clarification_questions are required when user input is needed"
             )
+        return self
+
+
+class RegenerationBrief(SchemaModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        str_strip_whitespace=True,
+        json_schema_extra={"examples": [REGENERATION_BRIEF_EXAMPLE]},
+    )
+
+    regeneration_brief_id: UUID
+    version: PositiveInt = 1
+    target_artifact_type: ReviewArtifactType
+    target_artifact_version: PositiveInt
+    source_stage: WorkflowStage
+    trigger_review_id: UUID
+    reason_codes: list[NonEmptyString] = Field(default_factory=list)
+    missing_requirements: list[NonEmptyString] = Field(default_factory=list)
+    hallucinated_requirements: list[NonEmptyString] = Field(default_factory=list)
+    weakened_requirements: list[NonEmptyString] = Field(default_factory=list)
+    clarification_questions: list[NonEmptyString] = Field(default_factory=list)
+    artifact_fingerprint: NonEmptyString
+    review_fingerprint: NonEmptyString
+    strategy_level: PositiveInt = 1
+    required_changes: list[NonEmptyString] = Field(min_length=1)
+    do_not_repeat: list[NonEmptyString] = Field(default_factory=list)
+
+
+class UserSuggestionsDraft(SchemaModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        str_strip_whitespace=True,
+        json_schema_extra={"examples": [USER_SUGGESTIONS_DRAFT_EXAMPLE]},
+    )
+
+    summary: NonEmptyString
+    needs_user_input: bool = False
+    questions: list[NonEmptyString] = Field(default_factory=list)
+    suggestions: list[NonEmptyString] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_items(self) -> UserSuggestionsDraft:
+        has_items = bool(self.questions or self.suggestions)
+        if not has_items:
+            raise ValueError("at least one question or suggestion is required")
+        if self.needs_user_input and not self.questions:
+            raise ValueError("needs_user_input=True requires at least one question")
+        return self
+
+
+class UserSuggestionsArtifact(SchemaModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        str_strip_whitespace=True,
+        json_schema_extra={"examples": [USER_SUGGESTIONS_ARTIFACT_EXAMPLE]},
+    )
+
+    suggestion_id: UUID
+    version: PositiveInt = 1
+    current_stage: WorkflowStage
+    trigger_status: AgentEventStatus
+    trigger_stop_reason: NonEmptyString
+    source: NonEmptyString
+    summary: NonEmptyString
+    needs_user_input: bool = False
+    questions: list[NonEmptyString] = Field(default_factory=list)
+    suggestions: list[NonEmptyString] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_items(self) -> UserSuggestionsArtifact:
+        has_items = bool(self.questions or self.suggestions)
+        if not has_items:
+            raise ValueError("at least one question or suggestion is required")
+        if self.needs_user_input and not self.questions:
+            raise ValueError("needs_user_input=True requires at least one question")
         return self
 
 
@@ -836,6 +980,9 @@ ARTIFACT_EXAMPLES = {
     CodeCandidate: CODE_CANDIDATE_EXAMPLE,
     ExecutionResult: EXECUTION_RESULT_EXAMPLE,
     RepairBrief: REPAIR_BRIEF_EXAMPLE,
+    RegenerationBrief: REGENERATION_BRIEF_EXAMPLE,
+    UserSuggestionsDraft: USER_SUGGESTIONS_DRAFT_EXAMPLE,
+    UserSuggestionsArtifact: USER_SUGGESTIONS_ARTIFACT_EXAMPLE,
     ClarificationRequest: CLARIFICATION_REQUEST_EXAMPLE,
     ClarificationTurn: CLARIFICATION_TURN_EXAMPLE,
     AgentEvent: AGENT_EVENT_EXAMPLE,
@@ -875,7 +1022,9 @@ __all__ = [
     "InterfaceSummary",
     "Priority",
     "REPAIR_BRIEF_EXAMPLE",
+    "REGENERATION_BRIEF_EXAMPLE",
     "REVIEW_DECISION_EXAMPLE",
+    "RegenerationBrief",
     "ReviewArtifactType",
     "ReviewDecision",
     "ReviewDecisionType",
@@ -892,6 +1041,10 @@ __all__ = [
     "TestCaseKind",
     "TestPlan",
     "TestPlanCase",
+    "USER_SUGGESTIONS_ARTIFACT_EXAMPLE",
+    "USER_SUGGESTIONS_DRAFT_EXAMPLE",
     "UISettings",
+    "UserSuggestionsArtifact",
+    "UserSuggestionsDraft",
     "WorkflowStage",
 ]

@@ -79,6 +79,155 @@ def make_contract(task: TaskEnvelope, **overrides) -> Contract:
 
 
 class ContractReviewerTest(unittest.TestCase):
+    def test_reviewer_rejects_time_conversion_contract_without_compose_from_parts(self) -> None:
+        task = make_task(
+            "Преобразуй время из формата 'YYYYMMDD' и 'HHMMSS' в строку в формате ISO 8601 с использованием Lua.",
+            {"wf": {"vars": {"json": {"IDOC": {"ZCDF_HEAD": {"DATUM": "20231015", "TIME": "153000"}}}}}},
+        )
+        contract = make_contract(
+            task,
+            goal="Сконвертировать значение времени и вернуть isoTime",
+            expected_behavior=[
+                "Считать time из wf.vars.json.IDOC.ZCDF_HEAD.TIME",
+                "Вернуть сконвертированное время в ключе isoTime",
+            ],
+            inputs=[
+                {
+                    "name": "time",
+                    "path": "wf.vars.json.IDOC.ZCDF_HEAD.TIME",
+                    "source": "wf.vars.json.IDOC.ZCDF_HEAD",
+                    "type": "string",
+                    "required": True,
+                }
+            ],
+            outputs=[{"name": "isoTime", "format": "json_lua_binding", "value_type": "string"}],
+            constraints=[
+                "task_type:time_conversion",
+                "time_target_format:iso",
+                "time_source_format:time_hhmmss",
+                "time_composition:single_input",
+                "use_direct_data_access",
+                "no_jsonpath",
+                "wrap_lua_in_jsonstring",
+                "prefer_minimal_solution",
+                "respect_lowcode_runtime",
+                "json_output_key:isoTime",
+                "lua_shape:return_expression",
+                "lua_helpers:none",
+            ],
+        )
+        reviewer = ContractReviewer(FailingLLMAdapter())
+
+        review, _ = reviewer.review_contract(task, contract)
+
+        self.assertEqual(review.decision, ReviewDecisionType.REGENERATE)
+        self.assertIn("missing_time_part_input", review.reason_codes)
+        self.assertIn("missing_time_composition", review.reason_codes)
+
+    def test_reviewer_rejects_wrong_normalize_field_for_array_normalization(self) -> None:
+        task = make_task(
+            "Как преобразовать структуру данных так, чтобы все элементы items в ZCDF_PACKAGES всегда были представлены в виде массивов",
+            {
+                "wf": {
+                    "vars": {
+                        "json": {
+                            "IDOC": {
+                                "ZCDF_HEAD": {
+                                    "ZCDF_PACKAGES": [
+                                        {"items": [{"sku": "A"}]},
+                                        {"items": {"sku": "B"}},
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        contract = make_contract(
+            task,
+            goal="Преобразовать данные из wf.vars.json.IDOC.ZCDF_HEAD.ZCDF_PACKAGES и вернуть transformedZcdfPackages",
+            expected_behavior=[
+                "Считать zcdfPackages из wf.vars.json.IDOC.ZCDF_HEAD.ZCDF_PACKAGES",
+                "Вернуть преобразованный результат в ключе transformedZcdfPackages",
+            ],
+            inputs=[
+                {
+                    "name": "zcdfPackages",
+                    "path": "wf.vars.json.IDOC.ZCDF_HEAD.ZCDF_PACKAGES",
+                    "source": "wf.vars.json.IDOC.ZCDF_HEAD",
+                    "type": "array<object>",
+                    "required": True,
+                }
+            ],
+            outputs=[{"name": "transformedZcdfPackages", "format": "json_lua_binding", "value_type": "array<object>"}],
+            constraints=[
+                "task_type:structure_transformation",
+                "normalize_field:ZCDF_PACKAGES",
+                "normalization_rule:ensure_array_at_path:ZCDF_PACKAGES",
+                "mutation_mode:return_transformed_copy",
+                "output_shape:array<object>",
+                "use_direct_data_access",
+                "no_jsonpath",
+                "wrap_lua_in_jsonstring",
+                "prefer_minimal_solution",
+                "respect_lowcode_runtime",
+                "json_output_key:transformedZcdfPackages",
+                "lua_shape:statement_block",
+                "lua_helpers:_utils.array.new",
+            ],
+        )
+        reviewer = ContractReviewer(FailingLLMAdapter())
+
+        review, _ = reviewer.review_contract(task, contract)
+
+        self.assertEqual(review.decision, ReviewDecisionType.REGENERATE)
+        self.assertIn("wrong_normalize_field", review.reason_codes)
+
+    def test_reviewer_rejects_code_extension_without_inferred_derived_output(self) -> None:
+        task = make_task(
+            "Добавь переменную с квадратом числа",
+            {"wf": {"vars": {}}},
+            existing_code='{"num":"lua{return tonumber(\'5\')}lua"}',
+        )
+        contract = make_contract(
+            task,
+            goal="Доработать existing_code, сохранив существующие bindings",
+            expected_behavior=["Сохранить совместимость по выходному ключу num"],
+            inputs=[
+                {
+                    "name": "existingCode",
+                    "path": "context.existing_code",
+                    "source": "context",
+                    "type": "string",
+                    "required": True,
+                }
+            ],
+            outputs=[{"name": "num", "format": "json_lua_binding", "value_type": "number"}],
+            constraints=[
+                "task_type:code_extension",
+                "extension_source:existing_code",
+                "preserve_existing_interface:true",
+                "extension_mode:augment_bindings",
+                "existing_binding_keys:num",
+                "use_direct_data_access",
+                "no_jsonpath",
+                "wrap_lua_in_jsonstring",
+                "prefer_minimal_solution",
+                "respect_lowcode_runtime",
+                "json_output_key:num",
+                "lua_shape:return_expression",
+                "lua_helpers:none",
+                "preserve_existing_code_structure",
+            ],
+        )
+        reviewer = ContractReviewer(FailingLLMAdapter())
+
+        review, _ = reviewer.review_contract(task, contract)
+
+        self.assertEqual(review.decision, ReviewDecisionType.REGENERATE)
+        self.assertIn("missing_extension_output", review.reason_codes)
+
     def test_reviewer_uses_llm_prompt_and_can_approve_precise_contract(self) -> None:
         task = make_task(
             "Из полученного списка email получи последний",
@@ -205,6 +354,69 @@ class ContractReviewerTest(unittest.TestCase):
         self.assertIn("в какой формат", review.clarification_questions[0].casefold())
         self.assertEqual(complexity.level, ComplexityLevel.MEDIUM)
         self.assertEqual(complexity.max_total_iterations, COMPLEXITY_ESTIMATE_EXAMPLE["max_total_iterations"])
+
+    def test_reviewer_approves_field_projection_contract_with_selection_fields(self) -> None:
+        task = make_task(
+            "Для полученных данных очисти значения переменных ID, ENTITY_ID, CALL",
+            {
+                "wf": {
+                    "vars": {
+                        "RESTbody": {
+                            "result": [
+                                {"ID": 1, "ENTITY_ID": 2, "CALL": "x", "OTHER": "drop"},
+                            ]
+                        }
+                    }
+                }
+            },
+        )
+        contract = make_contract(
+            task,
+            goal="Очистить структуру из wf.vars.RESTbody.result, сохранив только поля ID, ENTITY_ID, CALL, и вернуть restbodyResult",
+            expected_behavior=[
+                "Считать restbodyResult из wf.vars.RESTbody.result",
+                "Вернуть результат в ключе restbodyResult, сохранив в каждом объекте только поля ID, ENTITY_ID, CALL",
+            ],
+            inputs=[
+                {
+                    "name": "restbodyResult",
+                    "path": "wf.vars.RESTbody.result",
+                    "source": "wf.vars.RESTbody",
+                    "type": "array<object>",
+                    "required": True,
+                }
+            ],
+            outputs=[
+                {
+                    "name": "restbodyResult",
+                    "format": "json_lua_binding",
+                    "value_type": "array<object>",
+                }
+            ],
+            constraints=[
+                "task_type:field_projection",
+                "selection_fields:ID|ENTITY_ID|CALL",
+                "projection_mode:allowlist",
+                "use_direct_data_access",
+                "no_jsonpath",
+                "wrap_lua_in_jsonstring",
+                "prefer_minimal_solution",
+                "respect_lowcode_runtime",
+                "json_output_key:restbodyResult",
+                "lua_shape:statement_block",
+                "lua_helpers:_utils.array.new",
+            ],
+            edge_cases=[
+                "Пустой массив по пути wf.vars.RESTbody.result",
+                "Поле wf.vars.RESTbody.result отсутствует",
+                "Значение по пути wf.vars.RESTbody.result не соответствует типу array<object>",
+            ],
+        )
+        reviewer = ContractReviewer(FailingLLMAdapter())
+
+        review, _complexity = reviewer.review_contract(task, contract)
+
+        self.assertEqual(review.decision, ReviewDecisionType.APPROVE)
 
     def test_reviewer_persists_clarification_request_when_user_input_is_required(self) -> None:
         tempdir = tempfile.TemporaryDirectory()

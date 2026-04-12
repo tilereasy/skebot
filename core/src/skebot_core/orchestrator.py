@@ -20,6 +20,14 @@ from skebot_core.coder import CodeEditContext, Coder
 from skebot_core.contract_builder import ContractBuilder
 from skebot_core.contract_reviewer import ContractReviewer
 from skebot_core.executor_client import ExecutorClient
+from skebot_core.fingerprints import (
+    fingerprint_code_candidate,
+    fingerprint_contract,
+    fingerprint_execution_result,
+    fingerprint_generated_test_suite,
+    fingerprint_review_decision,
+    fingerprint_test_plan,
+)
 from skebot_core.iteration_policy import (
     DEFAULT_COMPLEXITY_LEVEL_NAME,
     ORCHESTRATOR_MAX_STAGE_STEPS,
@@ -35,7 +43,10 @@ from skebot_core.schemas import (
     Contract,
     ExecutionResult,
     ExecutionStatus,
+    GeneratedTestSuite,
     RepairBrief,
+    RegenerationBrief,
+    ReviewArtifactType,
     ReviewDecision,
     ReviewDecisionType,
     RootCause,
@@ -67,6 +78,7 @@ class OrchestratorConfig(BaseModel):
     code_artifact_type: str = "code_candidate"
     generated_suite_artifact_type: str = "generated_test_suite"
     repair_brief_artifact_type: str = "repair_brief"
+    regeneration_brief_artifact_type: str = "regeneration_brief"
     clarification_artifact_type: str = "clarification_request"
     max_stage_steps: int = Field(default=ORCHESTRATOR_MAX_STAGE_STEPS, ge=1)
     enable_stage_prints: bool = True
@@ -172,7 +184,9 @@ class PipelineOrchestrator:
 
             try:
                 if job.current_stage in {WorkflowStage.TASK_INTAKE, WorkflowStage.CONTRACT_BUILD}:
-                    self._run_contract_build(job.id, task)
+                    outcome = self._run_contract_build(job.id, task)
+                    if outcome is not None:
+                        return outcome
                     continue
                 if job.current_stage == WorkflowStage.CONTRACT_REVIEW:
                     outcome = self._run_contract_review(job.id, task)
@@ -180,7 +194,9 @@ class PipelineOrchestrator:
                         return outcome
                     continue
                 if job.current_stage == WorkflowStage.TEST_PLAN_GENERATION:
-                    self._run_test_plan_generation(job.id)
+                    outcome = self._run_test_plan_generation(job.id)
+                    if outcome is not None:
+                        return outcome
                     continue
                 if job.current_stage == WorkflowStage.TEST_REVIEW:
                     outcome = self._run_test_plan_review(job.id)
@@ -206,7 +222,9 @@ class PipelineOrchestrator:
                         return outcome
                     continue
                 if job.current_stage == WorkflowStage.REPAIR_GENERATION:
-                    self._run_repair_generation(job.id, task)
+                    outcome = self._run_repair_generation(job.id, task)
+                    if outcome is not None:
+                        return outcome
                     continue
             except Exception as exc:
                 self._handle_stage_exception(job.id, job.current_stage, exc)
@@ -229,16 +247,36 @@ class PipelineOrchestrator:
     def get_job_history(self, job_id: UUID | str) -> JobHistory:
         return self._artifact_store.get_job_history(job_id)
 
-    def _run_contract_build(self, job_id: UUID | str, task: TaskEnvelope) -> None:
+    def _run_contract_build(self, job_id: UUID | str, task: TaskEnvelope) -> OrchestrationResult | None:
         self._mark_stage_started(job_id, WorkflowStage.CONTRACT_BUILD, "Orchestrator запускает Contract Builder")
-        contract = self._contract_builder.build_contract(task, job_id=job_id)
+        regeneration_brief = self._latest_regeneration_brief(job_id, ReviewArtifactType.CONTRACT)
+        contract = self._contract_builder.build_contract(
+            task,
+            regeneration_brief=regeneration_brief,
+            job_id=job_id,
+        )
+        no_progress = self._detect_contract_no_progress(job_id, contract, regeneration_brief)
         self._transition(
             job_id,
             next_stage=WorkflowStage.CONTRACT_REVIEW,
             status=AgentEventStatus.PENDING,
             summary="Контракт собран, переход к Contract Reviewer",
-            payload={"contract_id": str(contract.contract_id), "contract_version": contract.version},
+            payload={
+                "contract_id": str(contract.contract_id),
+                "contract_version": contract.version,
+                **(
+                    {
+                        "source": "no_progress_guard",
+                        "no_progress": True,
+                        "artifact_fingerprint": no_progress["artifact_fingerprint"],
+                        "review_fingerprint": no_progress["review_fingerprint"],
+                    }
+                    if no_progress is not None
+                    else {}
+                ),
+            },
         )
+        return None
 
     def _run_contract_review(self, job_id: UUID | str, task: TaskEnvelope) -> OrchestrationResult | None:
         self._mark_stage_started(job_id, WorkflowStage.CONTRACT_REVIEW, "Orchestrator запускает Contract Reviewer")
@@ -256,13 +294,39 @@ class PipelineOrchestrator:
         if review.decision == ReviewDecisionType.CLARIFY_USER:
             return self._result(job_id, "waiting_user_clarification")
         if review.decision == ReviewDecisionType.REGENERATE:
+            regeneration_brief = self._build_regeneration_brief(
+                job_id=job_id,
+                review=review,
+                source_stage=WorkflowStage.CONTRACT_REVIEW,
+            )
+            self._artifact_store.save_artifact(
+                job_id,
+                self._config.regeneration_brief_artifact_type,
+                regeneration_brief,
+                version=regeneration_brief.version,
+            )
             stop_reason = self._schedule_iteration(
                 job_id,
                 loop_kind="contract_regeneration",
                 next_stage=WorkflowStage.CONTRACT_BUILD,
                 summary="Reviewer запросил перегенерацию контракта",
-                payload={"contract_version": contract.version, "review_id": str(review.review_id)},
-                abort_payload={"source": "contract_review", "review_id": str(review.review_id)},
+                payload={
+                    "contract_version": contract.version,
+                    "review_id": str(review.review_id),
+                    "regeneration_brief_id": str(regeneration_brief.regeneration_brief_id),
+                    "artifact_fingerprint": regeneration_brief.artifact_fingerprint,
+                    "review_fingerprint": regeneration_brief.review_fingerprint,
+                    "strategy_level": regeneration_brief.strategy_level,
+                    "loop_kind": "contract_regeneration",
+                },
+                abort_payload={
+                    "source": "contract_review",
+                    "review_id": str(review.review_id),
+                    "artifact_fingerprint": regeneration_brief.artifact_fingerprint,
+                    "review_fingerprint": regeneration_brief.review_fingerprint,
+                    "strategy_level": regeneration_brief.strategy_level,
+                    "loop_kind": "contract_regeneration",
+                },
             )
             if stop_reason is not None:
                 return self._result(job_id, stop_reason)
@@ -270,17 +334,37 @@ class PipelineOrchestrator:
         self._abort(job_id, stage=WorkflowStage.CONTRACT_REVIEW, summary=review.summary)
         return self._result(job_id, "review_aborted")
 
-    def _run_test_plan_generation(self, job_id: UUID | str) -> None:
+    def _run_test_plan_generation(self, job_id: UUID | str) -> OrchestrationResult | None:
         self._mark_stage_started(job_id, WorkflowStage.TEST_PLAN_GENERATION, "Orchestrator запускает Test Planner")
         contract = self._latest_artifact_model(job_id, self._config.contract_artifact_type, Contract)
-        test_plan = self._test_planner.build_test_plan(contract, job_id=job_id)
+        regeneration_brief = self._latest_regeneration_brief(job_id, ReviewArtifactType.TEST_PLAN)
+        test_plan = self._test_planner.build_test_plan(
+            contract,
+            regeneration_brief=regeneration_brief,
+            job_id=job_id,
+        )
+        no_progress = self._detect_test_plan_no_progress(job_id, test_plan, regeneration_brief)
         self._transition(
             job_id,
             next_stage=WorkflowStage.TEST_REVIEW,
             status=AgentEventStatus.PENDING,
             summary="План тестов собран, переход к Test Plan Reviewer",
-            payload={"test_plan_id": str(test_plan.test_plan_id), "test_plan_version": test_plan.version},
+            payload={
+                "test_plan_id": str(test_plan.test_plan_id),
+                "test_plan_version": test_plan.version,
+                **(
+                    {
+                        "source": "no_progress_guard",
+                        "no_progress": True,
+                        "artifact_fingerprint": no_progress["artifact_fingerprint"],
+                        "review_fingerprint": no_progress["review_fingerprint"],
+                    }
+                    if no_progress is not None
+                    else {}
+                ),
+            },
         )
+        return None
 
     def _run_test_plan_review(self, job_id: UUID | str) -> OrchestrationResult | None:
         self._mark_stage_started(job_id, WorkflowStage.TEST_REVIEW, "Orchestrator запускает Test Plan Reviewer")
@@ -299,13 +383,39 @@ class PipelineOrchestrator:
         if review.decision == ReviewDecisionType.CLARIFY_USER:
             return self._result(job_id, "waiting_user_clarification")
         if review.decision == ReviewDecisionType.REGENERATE:
+            regeneration_brief = self._build_regeneration_brief(
+                job_id=job_id,
+                review=review,
+                source_stage=WorkflowStage.TEST_REVIEW,
+            )
+            self._artifact_store.save_artifact(
+                job_id,
+                self._config.regeneration_brief_artifact_type,
+                regeneration_brief,
+                version=regeneration_brief.version,
+            )
             stop_reason = self._schedule_iteration(
                 job_id,
                 loop_kind="test_regeneration",
                 next_stage=WorkflowStage.TEST_PLAN_GENERATION,
                 summary="Reviewer запросил перегенерацию плана тестов",
-                payload={"test_plan_version": test_plan.version, "review_id": str(review.review_id)},
-                abort_payload={"source": "test_plan_review", "review_id": str(review.review_id)},
+                payload={
+                    "test_plan_version": test_plan.version,
+                    "review_id": str(review.review_id),
+                    "regeneration_brief_id": str(regeneration_brief.regeneration_brief_id),
+                    "artifact_fingerprint": regeneration_brief.artifact_fingerprint,
+                    "review_fingerprint": regeneration_brief.review_fingerprint,
+                    "strategy_level": regeneration_brief.strategy_level,
+                    "loop_kind": "test_regeneration",
+                },
+                abort_payload={
+                    "source": "test_plan_review",
+                    "review_id": str(review.review_id),
+                    "artifact_fingerprint": regeneration_brief.artifact_fingerprint,
+                    "review_fingerprint": regeneration_brief.review_fingerprint,
+                    "strategy_level": regeneration_brief.strategy_level,
+                    "loop_kind": "test_regeneration",
+                },
             )
             if stop_reason is not None:
                 return self._result(job_id, stop_reason)
@@ -361,6 +471,25 @@ class PipelineOrchestrator:
                 extra={"test_suite_id": str(suite.test_suite_id), "version": suite.version},
             )
             return self._result(job_id, "auto_execute_tests_disabled")
+
+        suite_no_progress = self._detect_test_suite_no_progress(job_id, suite)
+        if suite_no_progress is not None:
+            self._transition(
+                job_id,
+                next_stage=WorkflowStage.REPAIR_ANALYSIS,
+                status=AgentEventStatus.PENDING,
+                summary="Пересборка test suite не изменила suite, причина будет пересмотрена без повторного execution",
+                payload={
+                    "source": "no_progress_guard",
+                    "no_progress": True,
+                    "artifact_fingerprint": suite_no_progress["artifact_fingerprint"],
+                    "failure_fingerprint": suite_no_progress["failure_fingerprint"],
+                    "repair_brief_id": suite_no_progress["repair_brief_id"],
+                    "test_suite_id": str(suite.test_suite_id),
+                    "test_suite_version": suite.version,
+                },
+            )
+            return None
 
         self._transition(
             job_id,
@@ -452,7 +581,10 @@ class PipelineOrchestrator:
                 "repair_brief_id": str(repair_brief.repair_brief_id),
                 "root_cause": repair_brief.suspected_root_cause.value,
                 "repair_brief_version": repair_brief.version,
+                "artifact_fingerprint": repair_brief.artifact_fingerprint,
                 "failure_signature": analysis["failure_signature"],
+                "failure_fingerprint": analysis["failure_fingerprint"],
+                "strategy_level": repair_brief.strategy_level,
                 "source": analysis["source"],
             },
         )
@@ -468,7 +600,10 @@ class PipelineOrchestrator:
                 "repair_brief_id": str(repair_brief.repair_brief_id),
                 "root_cause": repair_brief.suspected_root_cause.value,
                 "repair_brief_version": repair_brief.version,
+                "artifact_fingerprint": repair_brief.artifact_fingerprint,
                 "failure_signature": analysis["failure_signature"],
+                "failure_fingerprint": analysis["failure_fingerprint"],
+                "strategy_level": repair_brief.strategy_level,
                 "source": analysis["source"],
             },
         )
@@ -479,10 +614,18 @@ class PipelineOrchestrator:
                 loop_kind="code_repair",
                 next_stage=WorkflowStage.REPAIR_GENERATION,
                 summary="Проблема классифицирована как code, переход к repair coding",
-                payload={"repair_brief_version": repair_brief.version},
+                payload={
+                    "repair_brief_version": repair_brief.version,
+                    "strategy_level": repair_brief.strategy_level,
+                    "loop_kind": "code_repair",
+                },
                 abort_payload={
                     "root_cause": repair_brief.suspected_root_cause.value,
+                    "artifact_fingerprint": repair_brief.artifact_fingerprint,
                     "failure_signature": analysis["failure_signature"],
+                    "failure_fingerprint": analysis["failure_fingerprint"],
+                    "strategy_level": repair_brief.strategy_level,
+                    "loop_kind": "code_repair",
                     "source": analysis["source"],
                 },
             )
@@ -496,10 +639,18 @@ class PipelineOrchestrator:
                 loop_kind="contract_regeneration",
                 next_stage=WorkflowStage.CONTRACT_BUILD,
                 summary="Проблема классифицирована как contract, начинается новый цикл контракта",
-                payload={"repair_brief_version": repair_brief.version},
+                payload={
+                    "repair_brief_version": repair_brief.version,
+                    "strategy_level": repair_brief.strategy_level,
+                    "loop_kind": "contract_regeneration",
+                },
                 abort_payload={
                     "root_cause": repair_brief.suspected_root_cause.value,
+                    "artifact_fingerprint": repair_brief.artifact_fingerprint,
                     "failure_signature": analysis["failure_signature"],
+                    "failure_fingerprint": analysis["failure_fingerprint"],
+                    "strategy_level": repair_brief.strategy_level,
+                    "loop_kind": "contract_regeneration",
                     "source": analysis["source"],
                 },
             )
@@ -513,10 +664,18 @@ class PipelineOrchestrator:
                 loop_kind="test_regeneration",
                 next_stage=WorkflowStage.TEST_PLAN_GENERATION,
                 summary="Проблема классифицирована как test_plan, план тестов будет пересобран",
-                payload={"repair_brief_version": repair_brief.version},
+                payload={
+                    "repair_brief_version": repair_brief.version,
+                    "strategy_level": repair_brief.strategy_level,
+                    "loop_kind": "test_regeneration",
+                },
                 abort_payload={
                     "root_cause": repair_brief.suspected_root_cause.value,
+                    "artifact_fingerprint": repair_brief.artifact_fingerprint,
                     "failure_signature": analysis["failure_signature"],
+                    "failure_fingerprint": analysis["failure_fingerprint"],
+                    "strategy_level": repair_brief.strategy_level,
+                    "loop_kind": "test_regeneration",
                     "source": analysis["source"],
                 },
             )
@@ -530,10 +689,18 @@ class PipelineOrchestrator:
                 loop_kind="test_regeneration",
                 next_stage=WorkflowStage.TEST_GENERATION,
                 summary="Проблема классифицирована как test_suite, suite будет пересобран",
-                payload={"repair_brief_version": repair_brief.version},
+                payload={
+                    "repair_brief_version": repair_brief.version,
+                    "strategy_level": repair_brief.strategy_level,
+                    "loop_kind": "test_regeneration",
+                },
                 abort_payload={
                     "root_cause": repair_brief.suspected_root_cause.value,
+                    "artifact_fingerprint": repair_brief.artifact_fingerprint,
                     "failure_signature": analysis["failure_signature"],
+                    "failure_fingerprint": analysis["failure_fingerprint"],
+                    "strategy_level": repair_brief.strategy_level,
+                    "loop_kind": "test_regeneration",
                     "source": analysis["source"],
                 },
             )
@@ -552,6 +719,7 @@ class PipelineOrchestrator:
             payload={
                 "root_cause": repair_brief.suspected_root_cause.value,
                 "failure_signature": analysis["failure_signature"],
+                "failure_fingerprint": analysis["failure_fingerprint"],
                 "source": analysis["source"],
             },
         )
@@ -559,16 +727,37 @@ class PipelineOrchestrator:
             return self._result(job_id, "executor_runtime_mismatch")
         return self._result(job_id, "executor_root_cause")
 
-    def _run_repair_generation(self, job_id: UUID | str, task: TaskEnvelope) -> None:
+    def _run_repair_generation(self, job_id: UUID | str, task: TaskEnvelope) -> OrchestrationResult | None:
         self._mark_stage_started(job_id, WorkflowStage.REPAIR_GENERATION, "Orchestrator запускает Coder по RepairBrief")
         repair_brief = self._latest_artifact_model(job_id, self._config.repair_brief_artifact_type, RepairBrief)
         latest_candidate = self._latest_artifact_model(job_id, self._config.code_artifact_type, CodeCandidate)
+        contract = self._latest_artifact_model(job_id, self._config.contract_artifact_type, Contract)
         repaired_candidate = self._coder.generate_from_repair_brief(
             repair_brief,
+            contract=contract,
             retrieval_hints=self._retrieval_hints(job_id, task),
             edit_context=self._repair_edit_context(latest_candidate),
             job_id=job_id,
         )
+        repair_no_progress = self._detect_repair_no_progress(job_id, repaired_candidate, repair_brief)
+        if repair_no_progress is not None:
+            self._transition(
+                job_id,
+                next_stage=WorkflowStage.REPAIR_ANALYSIS,
+                status=AgentEventStatus.PENDING,
+                summary="Repair не изменил candidate по существу, стратегия будет эскалирована без повторного execution",
+                payload={
+                    "source": "no_progress_guard",
+                    "no_progress": True,
+                    "artifact_fingerprint": repair_no_progress["artifact_fingerprint"],
+                    "failure_fingerprint": repair_no_progress["failure_fingerprint"],
+                    "repair_brief_id": str(repair_brief.repair_brief_id),
+                    "code_candidate_id": str(repaired_candidate.code_candidate_id),
+                    "code_candidate_version": repaired_candidate.version,
+                    "no_repair_applied": repaired_candidate.no_repair_applied,
+                },
+            )
+            return None
         if repaired_candidate.interface_summary.output_binding_keys != latest_candidate.interface_summary.output_binding_keys:
             self._transition(
                 job_id,
@@ -577,7 +766,7 @@ class PipelineOrchestrator:
                 summary="Исправленный код изменил interface_summary, test suite будет пересобран",
                 payload={"code_candidate_version": repaired_candidate.version},
             )
-            return
+            return None
         self._transition(
             job_id,
             next_stage=WorkflowStage.EXECUTION,
@@ -585,6 +774,7 @@ class PipelineOrchestrator:
             summary="Исправленный код готов, переход к повторному исполнению",
             payload={"code_candidate_version": repaired_candidate.version},
         )
+        return None
 
     def _build_repair_brief(
         self,
@@ -596,14 +786,24 @@ class PipelineOrchestrator:
     ) -> tuple[RepairBrief, dict[str, Any]]:
         combined_text = self._repair_combined_text(execution_result)
         failure_signature = self._repair_failure_signature(execution_result)
+        failure_fingerprint = fingerprint_execution_result(execution_result)
         root_cause, source = self._classify_repair_root_cause(combined_text)
         root_cause, source = self._guard_stuck_repair_loop(
             job_id,
             code_candidate=code_candidate,
-            failure_signature=failure_signature,
+            execution_result=execution_result,
             combined_text=combined_text,
             root_cause=root_cause,
             source=source,
+        )
+        root_cause, source, suggested_strategy = self._repair_strategy_decision(
+            job_id=job_id,
+            contract=contract,
+            execution_result=execution_result,
+            failure_fingerprint=failure_fingerprint,
+            root_cause=root_cause,
+            source=source,
+            combined_text=combined_text,
         )
         clarification_questions: list[str] = []
         can_be_solved_without_user = True
@@ -627,6 +827,14 @@ class PipelineOrchestrator:
             execution_id=execution_result.execution_id,
             suspected_root_cause=root_cause,
             confidence=self._repair_confidence(root_cause, execution_result),
+            artifact_fingerprint=fingerprint_code_candidate(code_candidate),
+            failure_fingerprint=failure_fingerprint,
+            strategy_level=self._repair_strategy_level(job_id, root_cause, failure_fingerprint),
+            failure_kinds=self._repair_failure_kinds(execution_result),
+            affected_case_ids=self._repair_affected_case_ids(execution_result),
+            affected_output_keys=self._repair_affected_output_keys(contract, code_candidate, execution_result),
+            suspected_input_paths=self._repair_suspected_input_paths(contract, execution_result, combined_text),
+            suggested_strategy=suggested_strategy,
             observed_failures=observed_failures,
             fix_targets=fix_targets,
             do_not_change=do_not_change,
@@ -635,9 +843,140 @@ class PipelineOrchestrator:
         )
         return repair_brief, {
             "failure_signature": failure_signature,
+            "failure_fingerprint": failure_fingerprint,
             "source": source,
             "executor_runtime_mismatch": self._is_executor_runtime_mismatch(combined_text),
         }
+
+    def _repair_failure_kinds(self, execution_result: ExecutionResult) -> list[str]:
+        kinds: list[str] = []
+        if execution_result.runtime_errors:
+            kinds.append("runtime_error")
+        kinds.extend(item.kind.value for item in execution_result.failures)
+        return self._dedupe(kinds or ["runtime_error"])
+
+    def _repair_affected_case_ids(self, execution_result: ExecutionResult) -> list[str]:
+        case_ids = [item.case_id for item in execution_result.runtime_errors]
+        case_ids.extend(item.case_id for item in execution_result.failures)
+        return self._dedupe(case_ids)
+
+    def _repair_affected_output_keys(
+        self,
+        contract: Contract,
+        code_candidate: CodeCandidate,
+        execution_result: ExecutionResult,
+    ) -> list[str]:
+        _ = execution_result
+        output_keys = list(code_candidate.interface_summary.output_binding_keys)
+        if not output_keys:
+            output_keys = [item.name for item in contract.outputs]
+        return self._dedupe(output_keys)
+
+    def _repair_suspected_input_paths(
+        self,
+        contract: Contract,
+        execution_result: ExecutionResult,
+        combined_text: str,
+    ) -> list[str]:
+        _ = execution_result
+        if any(token in combined_text for token in ("missing", "nil", "path", "input", "type mismatch")):
+            return self._dedupe([item.path for item in contract.inputs])
+        return self._dedupe([item.path for item in contract.inputs[:1]])
+
+    def _repair_suggested_strategy(
+        self,
+        root_cause: RootCause,
+        combined_text: str,
+        contract: Contract,
+        execution_result: ExecutionResult,
+    ) -> str:
+        _ = execution_result
+        task_type = self._contract_task_type(contract)
+        if root_cause == RootCause.EXECUTOR:
+            return "investigate_executor_runtime"
+        if root_cause == RootCause.TEST_SUITE:
+            return "regenerate_test_suite"
+        if root_cause == RootCause.TEST_PLAN:
+            return "regenerate_test_plan"
+        if root_cause == RootCause.CONTRACT:
+            return "regenerate_contract"
+        if root_cause == RootCause.TASK:
+            return "clarify_user"
+        if task_type == "field_projection" and self._selection_fields(contract):
+            return "project_selected_fields"
+        if any(token in combined_text for token in ("missing-path handling mismatch", "nil value", "attempt to index a nil value", "missing")):
+            return "guard_missing_input"
+        if any(token in combined_text for token in ("syntax error", "unexpected symbol")):
+            return "fix_lua_syntax"
+        if any(token in combined_text for token in ("output block must keep lua wrapper", "missing code for output key")):
+            return "restore_output_wrapper"
+        if task_type in {"time_conversion", "structure_transformation", "filtering"}:
+            return "rebuild_from_contract"
+        if any(token in combined_text for token in ("expected exact result mismatch", "value type mismatch")):
+            return "adjust_transformation_logic"
+        return "repair_code_logic"
+
+    def _repair_strategy_decision(
+        self,
+        *,
+        job_id: UUID | str,
+        contract: Contract,
+        execution_result: ExecutionResult,
+        failure_fingerprint: str,
+        root_cause: RootCause,
+        source: str,
+        combined_text: str,
+    ) -> tuple[RootCause, str, str]:
+        default_strategy = self._repair_suggested_strategy(root_cause, combined_text, contract, execution_result)
+        if root_cause != RootCause.CODE:
+            return root_cause, source, default_strategy
+
+        task_type = self._contract_task_type(contract)
+        repair_attempt_count = self._iteration_counts(job_id)["code_repairs"]
+        has_short_cycle = self._has_short_repair_cycle(job_id)
+        noop_streak = self._trailing_noop_repair_count(job_id)
+        repeated_failure_count = self._trailing_repair_failure_count(
+            job_id,
+            failure_fingerprint=failure_fingerprint,
+            root_cause=RootCause.CODE,
+        )
+
+        if repair_attempt_count == 0:
+            return root_cause, source, "llm_repair_from_brief"
+        if repair_attempt_count == 1 and noop_streak == 0 and not has_short_cycle and repeated_failure_count < 2:
+            return root_cause, source, "llm_repair_from_brief_with_prior_failures"
+
+        if noop_streak >= 2 or repeated_failure_count >= 3 or has_short_cycle:
+            if not self._contract_has_family_constraints(contract):
+                return RootCause.CONTRACT, "repair_strategy_escalation", "regenerate_contract"
+            if self._execution_looks_like_test_plan_gap(execution_result):
+                return RootCause.TEST_PLAN, "repair_strategy_escalation", "regenerate_test_plan"
+            if task_type in {
+                "time_conversion",
+                "structure_transformation",
+                "field_projection",
+                "filtering",
+                "code_extension",
+            }:
+                return RootCause.TEST_PLAN, "repair_strategy_escalation", "regenerate_test_plan"
+            return RootCause.CONTRACT, "repair_strategy_escalation", "regenerate_contract"
+
+        return root_cause, source, "llm_repair_from_brief_with_prior_failures" if repair_attempt_count >= 1 else default_strategy
+
+    def _repair_strategy_level(
+        self,
+        job_id: UUID | str,
+        root_cause: RootCause,
+        failure_fingerprint: str,
+    ) -> int:
+        artifacts = self._artifact_store.list_job_artifacts(job_id, artifact_type=self._config.repair_brief_artifact_type)
+        level = 1
+        for artifact in reversed(artifacts):
+            brief = RepairBrief.model_validate(artifact.payload_json)
+            if brief.suspected_root_cause != root_cause or brief.failure_fingerprint != failure_fingerprint:
+                break
+            level = max(level, brief.strategy_level + 1)
+        return level
 
     def _repair_fix_targets(
         self,
@@ -654,6 +993,11 @@ class PipelineOrchestrator:
 
         combined = self._repair_combined_text(execution_result)
         targets: list[str] = []
+        selection_fields = self._selection_fields(contract)
+        if selection_fields:
+            targets.append(
+                "Сохранить в результате только поля " + ", ".join(selection_fields) + "."
+            )
         if any(token in combined for token in ("unexpected symbol", "syntax error", "[string")):
             targets.append("Исправить Lua syntax error в одном или нескольких binding blocks.")
         if any(token in combined for token in ("attempt to index a nil value", "nil value", "missing-path handling mismatch")):
@@ -665,6 +1009,18 @@ class PipelineOrchestrator:
         if not targets:
             targets.append(f"Исправить код так, чтобы он удовлетворял контракту и output key {contract.outputs[0].name}.")
         return self._dedupe(targets)
+
+    def _contract_task_type(self, contract: Contract) -> str:
+        for constraint in contract.constraints:
+            if constraint.startswith("task_type:"):
+                return constraint.split(":", 1)[1]
+        return "general_lowcode_task"
+
+    def _selection_fields(self, contract: Contract) -> list[str]:
+        for constraint in contract.constraints:
+            if constraint.startswith("selection_fields:"):
+                return [item for item in constraint.split(":", 1)[1].split("|") if item]
+        return []
 
     def _repair_observed_failures(self, execution_result: ExecutionResult) -> list[str]:
         failures: list[str] = []
@@ -797,7 +1153,7 @@ class PipelineOrchestrator:
         job_id: UUID | str,
         *,
         code_candidate: CodeCandidate,
-        failure_signature: str,
+        execution_result: ExecutionResult,
         combined_text: str,
         root_cause: RootCause,
         source: str,
@@ -808,19 +1164,22 @@ class PipelineOrchestrator:
         candidates = self._artifact_store.list_job_artifacts(job_id, artifact_type=self._config.code_artifact_type)
         if len(candidates) < 2:
             return root_cause, source
-        if candidates[-2].payload_json.get("code") != code_candidate.code:
+        previous_candidate = CodeCandidate.model_validate(candidates[-2].payload_json)
+        if fingerprint_code_candidate(previous_candidate) != fingerprint_code_candidate(code_candidate):
             return root_cause, source
 
         executions = self._artifact_store.list_execution_runs(job_id)
         if len(executions) < 2:
             return root_cause, source
         previous_execution = ExecutionResult.model_validate(executions[-2].payload_json)
-        if self._repair_failure_signature(previous_execution) != failure_signature:
+        if fingerprint_execution_result(previous_execution) != fingerprint_execution_result(execution_result):
             return root_cause, source
 
         if self._is_executor_runtime_mismatch(combined_text):
             return RootCause.EXECUTOR, "repair_loop_guard"
-        return RootCause.TEST_SUITE, "repair_loop_guard"
+        if self._is_opaque_harness_failure(combined_text):
+            return RootCause.TEST_SUITE, "repair_loop_guard"
+        return root_cause, source
 
     def _freeze_for_repair_clarification(
         self,
@@ -894,6 +1253,36 @@ class PipelineOrchestrator:
             raise ArtifactStoreNotFoundError(f"Execution history for job {job_id} was not found")
         return ExecutionResult.model_validate(executions[-1].payload_json)
 
+    def _latest_regeneration_brief(
+        self,
+        job_id: UUID | str,
+        target_artifact_type: ReviewArtifactType,
+    ) -> RegenerationBrief | None:
+        artifacts = self._artifact_store.list_job_artifacts(
+            job_id,
+            artifact_type=self._config.regeneration_brief_artifact_type,
+        )
+        for artifact in reversed(artifacts):
+            brief = RegenerationBrief.model_validate(artifact.payload_json)
+            if brief.target_artifact_type == target_artifact_type:
+                return brief
+        return None
+
+    def _artifact_model_by_version(
+        self,
+        job_id: UUID | str,
+        artifact_type: str,
+        type_hint: type[Any],
+        version: int,
+    ):
+        artifacts = self._artifact_store.list_job_artifacts(job_id, artifact_type=artifact_type)
+        for artifact in artifacts:
+            if artifact.version == version:
+                return type_hint.model_validate(artifact.payload_json)
+        raise ArtifactStoreNotFoundError(
+            f"Artifact {artifact_type} version {version} for job {job_id} was not found"
+        )
+
     def _latest_artifact_model(
         self,
         job_id: UUID | str,
@@ -907,6 +1296,278 @@ class PipelineOrchestrator:
         if type_hint is Any:
             return payload
         return type_hint.model_validate(payload)
+
+    def _build_regeneration_brief(
+        self,
+        *,
+        job_id: UUID | str,
+        review: ReviewDecision,
+        source_stage: WorkflowStage,
+    ) -> RegenerationBrief:
+        findings = self._dedupe(
+            review.missing_requirements
+            + review.hallucinated_requirements
+            + review.weakened_requirements
+        )
+        required_changes = findings or [review.summary]
+        do_not_repeat = self._dedupe(review.hallucinated_requirements + review.weakened_requirements)
+        artifact_fingerprint = self._artifact_fingerprint_for_review_target(
+            job_id=job_id,
+            artifact_type=review.artifact_type,
+            artifact_version=review.artifact_version,
+        )
+        return RegenerationBrief(
+            regeneration_brief_id=uuid4(),
+            version=self._next_artifact_version(job_id, self._config.regeneration_brief_artifact_type),
+            target_artifact_type=review.artifact_type,
+            target_artifact_version=review.artifact_version,
+            source_stage=source_stage,
+            trigger_review_id=review.review_id,
+            reason_codes=review.reason_codes,
+            missing_requirements=review.missing_requirements,
+            hallucinated_requirements=review.hallucinated_requirements,
+            weakened_requirements=review.weakened_requirements,
+            clarification_questions=review.clarification_questions,
+            artifact_fingerprint=artifact_fingerprint,
+            review_fingerprint=fingerprint_review_decision(review),
+            strategy_level=self._regeneration_strategy_level(job_id, review),
+            required_changes=required_changes,
+            do_not_repeat=do_not_repeat,
+        )
+
+    def _artifact_fingerprint_for_review_target(
+        self,
+        *,
+        job_id: UUID | str,
+        artifact_type: ReviewArtifactType,
+        artifact_version: int,
+    ) -> str:
+        if artifact_type == ReviewArtifactType.CONTRACT:
+            artifact = self._artifact_model_by_version(
+                job_id,
+                self._config.contract_artifact_type,
+                Contract,
+                artifact_version,
+            )
+            return fingerprint_contract(artifact)
+        artifact = self._artifact_model_by_version(
+            job_id,
+            self._config.test_plan_artifact_type,
+            TestPlan,
+            artifact_version,
+        )
+        return fingerprint_test_plan(artifact)
+
+    def _regeneration_strategy_level(
+        self,
+        job_id: UUID | str,
+        review: ReviewDecision,
+    ) -> int:
+        artifacts = self._artifact_store.list_job_artifacts(
+            job_id,
+            artifact_type=self._config.regeneration_brief_artifact_type,
+        )
+        level = 1
+        review_fingerprint = fingerprint_review_decision(review)
+        for artifact in reversed(artifacts):
+            brief = RegenerationBrief.model_validate(artifact.payload_json)
+            if (
+                brief.target_artifact_type != review.artifact_type
+                or brief.review_fingerprint != review_fingerprint
+            ):
+                break
+            level = max(level, brief.strategy_level + 1)
+        return level
+
+    def _detect_contract_no_progress(
+        self,
+        job_id: UUID | str,
+        contract: Contract,
+        regeneration_brief: RegenerationBrief | None,
+    ) -> dict[str, str] | None:
+        if regeneration_brief is None:
+            return None
+        if regeneration_brief.target_artifact_version >= contract.version:
+            return None
+        previous_contract = self._artifact_model_by_version(
+            job_id,
+            self._config.contract_artifact_type,
+            Contract,
+            regeneration_brief.target_artifact_version,
+        )
+        previous_fingerprint = fingerprint_contract(previous_contract)
+        current_fingerprint = fingerprint_contract(contract)
+        if previous_fingerprint != current_fingerprint:
+            return None
+        return {
+            "artifact_fingerprint": current_fingerprint,
+            "review_fingerprint": regeneration_brief.review_fingerprint,
+        }
+
+    def _detect_test_plan_no_progress(
+        self,
+        job_id: UUID | str,
+        test_plan: TestPlan,
+        regeneration_brief: RegenerationBrief | None,
+    ) -> dict[str, str] | None:
+        if regeneration_brief is None:
+            return None
+        if regeneration_brief.target_artifact_version >= test_plan.version:
+            return None
+        previous_test_plan = self._artifact_model_by_version(
+            job_id,
+            self._config.test_plan_artifact_type,
+            TestPlan,
+            regeneration_brief.target_artifact_version,
+        )
+        previous_fingerprint = fingerprint_test_plan(previous_test_plan)
+        current_fingerprint = fingerprint_test_plan(test_plan)
+        if previous_fingerprint != current_fingerprint:
+            return None
+        return {
+            "artifact_fingerprint": current_fingerprint,
+            "review_fingerprint": regeneration_brief.review_fingerprint,
+        }
+
+    def _detect_repair_no_progress(
+        self,
+        job_id: UUID | str,
+        code_candidate: CodeCandidate,
+        repair_brief: RepairBrief,
+    ) -> dict[str, str] | None:
+        artifacts = self._artifact_store.list_job_artifacts(job_id, artifact_type=self._config.code_artifact_type)
+        if len(artifacts) < 2:
+            return None
+        previous_candidate = CodeCandidate.model_validate(artifacts[-2].payload_json)
+        previous_fingerprint = fingerprint_code_candidate(previous_candidate)
+        current_fingerprint = fingerprint_code_candidate(code_candidate)
+        if code_candidate.no_repair_applied or previous_fingerprint == current_fingerprint:
+            return {
+                "artifact_fingerprint": current_fingerprint,
+                "failure_fingerprint": repair_brief.failure_fingerprint,
+            }
+        return None
+
+    def _detect_test_suite_no_progress(
+        self,
+        job_id: UUID | str,
+        test_suite: GeneratedTestSuite,
+    ) -> dict[str, str] | None:
+        try:
+            repair_brief = self._latest_artifact_model(job_id, self._config.repair_brief_artifact_type, RepairBrief)
+        except ArtifactStoreNotFoundError:
+            return None
+        if repair_brief.suspected_root_cause != RootCause.TEST_SUITE:
+            return None
+        artifacts = self._artifact_store.list_job_artifacts(
+            job_id,
+            artifact_type=self._config.generated_suite_artifact_type,
+        )
+        if len(artifacts) < 2:
+            return None
+        previous_suite = GeneratedTestSuite.model_validate(artifacts[-2].payload_json)
+        previous_fingerprint = fingerprint_generated_test_suite(previous_suite)
+        current_fingerprint = fingerprint_generated_test_suite(test_suite)
+        if previous_fingerprint != current_fingerprint:
+            return None
+        return {
+            "artifact_fingerprint": current_fingerprint,
+            "failure_fingerprint": repair_brief.failure_fingerprint,
+            "repair_brief_id": str(repair_brief.repair_brief_id),
+        }
+
+    def _has_short_repair_cycle(self, job_id: UUID | str) -> bool:
+        executions = self._artifact_store.list_execution_runs(job_id)
+        if len(executions) < 3:
+            return False
+        candidate_artifacts = self._artifact_store.list_job_artifacts(job_id, artifact_type=self._config.code_artifact_type)
+        candidates_by_id = {
+            str(candidate.payload_json["code_candidate_id"]): fingerprint_code_candidate(candidate.payload_json)
+            for candidate in candidate_artifacts
+            if "code_candidate_id" in candidate.payload_json
+        }
+        states: list[tuple[str, str]] = []
+        for execution in executions[-4:]:
+            execution_model = ExecutionResult.model_validate(execution.payload_json)
+            candidate_fp = candidates_by_id.get(str(execution_model.code_candidate_id))
+            if candidate_fp is None:
+                continue
+            states.append((candidate_fp, fingerprint_execution_result(execution_model)))
+        if len(states) >= 4 and states[-1] == states[-3] and states[-2] == states[-4]:
+            return True
+        if len(states) >= 4 and states[-1] == states[-4] and len({states[-1], states[-2], states[-3]}) == 3:
+            return True
+        return False
+
+    def _trailing_noop_repair_count(self, job_id: UUID | str) -> int:
+        artifacts = self._artifact_store.list_job_artifacts(job_id, artifact_type=self._config.code_artifact_type)
+        count = 0
+        for artifact in reversed(artifacts):
+            if artifact.payload_json.get("created_from") != CodeCandidateSource.REPAIR_BRIEF.value:
+                break
+            if not artifact.payload_json.get("no_repair_applied", False):
+                break
+            count += 1
+        return count
+
+    def _trailing_repair_failure_count(
+        self,
+        job_id: UUID | str,
+        *,
+        failure_fingerprint: str,
+        root_cause: RootCause,
+    ) -> int:
+        artifacts = self._artifact_store.list_job_artifacts(job_id, artifact_type=self._config.repair_brief_artifact_type)
+        count = 0
+        for artifact in reversed(artifacts):
+            repair_brief = RepairBrief.model_validate(artifact.payload_json)
+            if repair_brief.suspected_root_cause != root_cause:
+                break
+            if repair_brief.failure_fingerprint != failure_fingerprint:
+                break
+            count += 1
+        return count
+
+    def _execution_looks_like_test_plan_gap(self, execution_result: ExecutionResult) -> bool:
+        if execution_result.runtime_errors:
+            return False
+        if not execution_result.failures:
+            return False
+        return all(item.expected or item.actual for item in execution_result.failures)
+
+    def _contract_has_family_constraints(self, contract: Contract) -> bool:
+        task_type = self._contract_task_type(contract)
+        if task_type == "time_conversion":
+            return self._has_contract_constraint_prefix(contract, "time_source_format:") and self._has_contract_constraint_prefix(contract, "time_target_format:")
+        if task_type == "structure_transformation":
+            return self._has_contract_constraint_prefix(contract, "normalize_field:") and self._has_contract_constraint_prefix(contract, "normalization_rule:")
+        if task_type == "code_extension":
+            return (
+                self._has_contract_constraint(contract, "extension_source:existing_code")
+                and self._has_contract_constraint(contract, "preserve_existing_interface:true")
+                and self._has_contract_constraint_prefix(contract, "extension_mode:")
+                and len(contract.outputs) >= 2
+            )
+        return True
+
+    def _has_contract_constraint(self, contract: Contract, expected: str) -> bool:
+        return expected in contract.constraints
+
+    def _has_contract_constraint_prefix(self, contract: Contract, prefix: str) -> bool:
+        return any(item.startswith(prefix) for item in contract.constraints)
+
+    def _is_opaque_harness_failure(self, combined_text: str) -> bool:
+        return any(
+            token in combined_text
+            for token in (
+                "test failed without explicit failure line",
+                "generatedtestsuite",
+                "failed to load candidate",
+                "tests/helpers/runtime_mock.lua",
+                "tests/helpers/candidate_loader.lua",
+                "run_tests.lua",
+            )
+        )
 
     def _next_artifact_version(self, job_id: UUID | str, artifact_type: str) -> int:
         artifacts = self._artifact_store.list_job_artifacts(job_id, artifact_type=artifact_type)
@@ -1155,6 +1816,73 @@ class PipelineOrchestrator:
             iteration_count=job.iteration_count,
             summary=summary,
             extra=payload,
+        )
+
+    def _freeze_for_no_progress(
+        self,
+        job_id: UUID | str,
+        *,
+        task: TaskEnvelope,
+        contract: Contract,
+        source_stage: WorkflowStage,
+        summary: str,
+        questions: list[str],
+        payload: dict[str, Any],
+    ) -> None:
+        asked_at = _utcnow()
+        effective_questions = questions or [
+            "Автоматическая генерация не смогла продвинуться по этой задаче. Уточни ожидаемое поведение или добавь недостающий контекст, чтобы продолжить."
+        ]
+        request = ClarificationRequest(
+            clarification_id=uuid4(),
+            task_id=task.task_id,
+            contract_version=contract.version,
+            source_stage=source_stage,
+            asked_by="orchestrator",
+            asked_at=asked_at,
+            questions=effective_questions,
+            blocking=True,
+        )
+        self._artifact_store.create_clarification_request(
+            job_id,
+            task_id=task.task_id,
+            contract_version=contract.version,
+            source_stage=source_stage,
+            questions=request.questions,
+            asked_by=request.asked_by,
+            blocking=True,
+            clarification_id=request.clarification_id,
+            created_at=asked_at,
+        )
+        self._artifact_store.save_artifact(job_id, self._config.clarification_artifact_type, request)
+        self._artifact_store.update_job(
+            job_id,
+            status=AgentEventStatus.WAITING_USER_CLARIFICATION,
+            current_stage=WorkflowStage.USER_CLARIFICATION,
+        )
+        self._artifact_store.append_event(
+            job_id,
+            stage=WorkflowStage.USER_CLARIFICATION,
+            status=AgentEventStatus.WAITING_USER_CLARIFICATION,
+            summary=summary,
+            payload={
+                **payload,
+                "clarification_id": str(request.clarification_id),
+            },
+            created_at=asked_at,
+        )
+        job = self._artifact_store.get_job(job_id)
+        self._print_stage_trace(
+            event="waiting_user_clarification",
+            job_id=job.id,
+            stage=WorkflowStage.USER_CLARIFICATION,
+            status=AgentEventStatus.WAITING_USER_CLARIFICATION,
+            iteration_count=job.iteration_count,
+            summary=summary,
+            extra={
+                **payload,
+                "clarification_id": str(request.clarification_id),
+            },
         )
 
     def _handle_stage_exception(self, job_id: UUID | str, stage: WorkflowStage, exc: Exception) -> None:

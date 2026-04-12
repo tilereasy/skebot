@@ -40,6 +40,16 @@ from skebot_core.contract_reviewer import (
     ContractReviewer,
     ContractReviewerConfig,
 )
+from skebot_core.fingerprints import (
+    fingerprint_code_candidate,
+    fingerprint_contract,
+    fingerprint_execution_result,
+    fingerprint_generated_test_suite,
+    fingerprint_regeneration_brief,
+    fingerprint_repair_brief,
+    fingerprint_review_decision,
+    fingerprint_test_plan,
+)
 from skebot_core.llm_adapter import (
     GenerationSettings,
     LLMAdapter,
@@ -67,7 +77,9 @@ from skebot_core.prompts import (
     build_json_repair_prompt,
     build_test_plan_reviewer_prompt,
     build_test_planner_prompt,
+    build_user_suggestions_prompt,
 )
+from skebot_core.suggestion_generator import SuggestionGenerator, SuggestionGeneratorConfig
 from skebot_core.test_planner import (
     DraftPlanCase,
     TestPlanDraft,
@@ -108,6 +120,7 @@ from skebot_core.schemas import (
     InterfaceSummary,
     Priority,
     RepairBrief,
+    RegenerationBrief,
     ReviewArtifactType,
     ReviewDecision,
     ReviewDecisionType,
@@ -121,6 +134,8 @@ from skebot_core.schemas import (
     TestPlan,
     TestPlanCase,
     UISettings,
+    UserSuggestionsArtifact,
+    UserSuggestionsDraft,
     WorkflowStage,
 )
 
@@ -160,6 +175,14 @@ __all__ = [
     "ExecutionStatus",
     "FailureEntry",
     "FailureKind",
+    "fingerprint_code_candidate",
+    "fingerprint_contract",
+    "fingerprint_execution_result",
+    "fingerprint_generated_test_suite",
+    "fingerprint_regeneration_brief",
+    "fingerprint_repair_brief",
+    "fingerprint_review_decision",
+    "fingerprint_test_plan",
     "GeneratedTestFile",
     "GeneratedTestFileKind",
     "GeneratedTestSuite",
@@ -178,6 +201,7 @@ __all__ = [
     "OllamaLLMAdapter",
     "ORCHESTRATOR_MAX_STAGE_STEPS",
     "Priority",
+    "RegenerationBrief",
     "budget_for_level_name",
     "build_code_generation_prompt",
     "build_coder_from_contract_prompt",
@@ -189,6 +213,7 @@ __all__ = [
     "build_json_repair_prompt",
     "build_test_plan_reviewer_prompt",
     "build_test_planner_prompt",
+    "build_user_suggestions_prompt",
     "ContractReviewDraft",
     "ContractReviewer",
     "ContractReviewerConfig",
@@ -211,6 +236,8 @@ __all__ = [
     "TaskContextFile",
     "TaskEnvelope",
     "TaskMode",
+    "SuggestionGenerator",
+    "SuggestionGeneratorConfig",
     "TestPlanReviewDraft",
     "TestPlanReviewer",
     "TestPlanReviewerConfig",
@@ -221,6 +248,8 @@ __all__ = [
     "TestPlan",
     "TestPlanCase",
     "UISettings",
+    "UserSuggestionsArtifact",
+    "UserSuggestionsDraft",
     "WorkflowStage",
     "Tester",
     "TesterConfig",

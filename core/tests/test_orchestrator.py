@@ -135,7 +135,15 @@ class FakeCoder:
             self._store.save_artifact(job_id, "code_candidate", candidate, version=candidate.version)
         return candidate
 
-    def generate_from_repair_brief(self, repair_brief: RepairBrief, *, retrieval_hints=None, edit_context, job_id=None):
+    def generate_from_repair_brief(
+        self,
+        repair_brief: RepairBrief,
+        *,
+        contract=None,
+        retrieval_hints=None,
+        edit_context,
+        job_id=None,
+    ):
         candidate = CodeCandidate(
             code_candidate_id=uuid4(),
             contract_id=repair_brief.contract_id,
@@ -170,6 +178,32 @@ class RobustCoder(FakeCoder):
             code='{"lastEmail":"lua{local source = wf.vars.emails if type(source) ~= \'table\' or #source == 0 then return nil end return source[#source]}lua"}',
             retrieval_refs=[],
             created_from=CodeCandidateSource.CONTRACT,
+        )
+        if job_id is not None:
+            self._store.save_artifact(job_id, "code_candidate", candidate, version=candidate.version)
+        return candidate
+
+
+class NoopRepairCoder(FakeCoder):
+    def generate_from_repair_brief(
+        self,
+        repair_brief: RepairBrief,
+        *,
+        contract=None,
+        retrieval_hints=None,
+        edit_context,
+        job_id=None,
+    ):
+        candidate = CodeCandidate(
+            code_candidate_id=uuid4(),
+            contract_id=repair_brief.contract_id,
+            version=self._next_version(job_id),
+            mode="lowcode_binding",
+            interface_summary=InterfaceSummary(output_binding_keys=["lastEmail"]),
+            code=edit_context.original_code,
+            retrieval_refs=[],
+            created_from=CodeCandidateSource.REPAIR_BRIEF,
+            no_repair_applied=True,
         )
         if job_id is not None:
             self._store.save_artifact(job_id, "code_candidate", candidate, version=candidate.version)
@@ -299,7 +333,8 @@ class SimpleTestPlanner:
     def __init__(self, store: SQLiteArtifactStore) -> None:
         self._store = store
 
-    def build_test_plan(self, contract: Contract, *, job_id=None) -> TestPlan:
+    def build_test_plan(self, contract: Contract, *, regeneration_brief=None, job_id=None) -> TestPlan:
+        _ = regeneration_brief
         payload = copy.deepcopy(TEST_PLAN_EXAMPLE)
         payload["contract_id"] = str(contract.contract_id)
         payload["test_plan_id"] = str(uuid4())
@@ -432,7 +467,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
         self.assertEqual(len(history.clarifications), 1)
         self.assertIn("В какой формат нужно конвертировать время", history.clarifications[0].entries[0].question)
 
-    def test_contract_review_regeneration_restarts_contract_loop_and_increments_iteration(self) -> None:
+    def test_contract_review_regeneration_no_progress_does_not_early_clarify(self) -> None:
         adapter = FailingLLMAdapter()
         orchestrator = PipelineOrchestrator(
             artifact_store=self.store,
@@ -456,10 +491,20 @@ class PipelineOrchestratorTest(unittest.TestCase):
 
         result = orchestrator.start_job(task)
         contract_history = self.store.list_job_artifacts(result.job_id, artifact_type="contract")
+        history = self.store.get_job_history(result.job_id)
 
         self.assertEqual(result.current_stage, WorkflowStage.COMPLETED)
+        self.assertEqual(result.status, AgentEventStatus.COMPLETED)
         self.assertEqual(result.iteration_count, 1)
         self.assertEqual([artifact.version for artifact in contract_history], [1, 2])
+        no_progress_events = [
+            event
+            for event in history.events
+            if event.payload_json.get("source") == "no_progress_guard"
+        ]
+        self.assertTrue(no_progress_events)
+        self.assertTrue(no_progress_events[0].payload_json["no_progress"])
+        self.assertFalse(history.clarifications)
 
     def test_failed_execution_triggers_repair_brief_and_repair_coding(self) -> None:
         adapter = FailingLLMAdapter()
@@ -615,6 +660,34 @@ class PipelineOrchestratorTest(unittest.TestCase):
 
         self.assertEqual(repair_brief.suspected_root_cause, RootCause.TEST_SUITE)
         self.assertEqual(analysis["source"], "repair_loop_guard")
+
+    def test_noop_repair_candidate_exhausts_budget_without_early_clarification(self) -> None:
+        adapter = FailingLLMAdapter()
+        orchestrator = PipelineOrchestrator(
+            artifact_store=self.store,
+            contract_builder=ContractBuilder(adapter, artifact_store=self.store),
+            contract_reviewer=FakeContractReviewer(
+                self.store,
+                decisions=[ReviewDecisionType.APPROVE],
+            ),
+            test_planner=TestPlanner(adapter, artifact_store=self.store),
+            test_plan_reviewer=ApprovingTestPlanReviewer(self.store),
+            coder=NoopRepairCoder(self.store),
+            tester=Tester(artifact_store=self.store),
+            executor_client=FakeExecutorClient(self.store),
+        )
+        task = make_task()
+
+        result = orchestrator.start_job(task)
+        history = self.store.get_job_history(result.job_id)
+
+        self.assertEqual(result.current_stage, WorkflowStage.REPAIR_ANALYSIS)
+        self.assertEqual(result.status, AgentEventStatus.ABORTED)
+        self.assertEqual(result.stop_reason, "code_repair_limit_exhausted")
+        self.assertEqual(len(history.execution_runs), 1)
+        self.assertEqual(history.events[-1].payload_json["source"], "runtime_diagnostics")
+        self.assertIn("failure_fingerprint", history.events[-1].payload_json)
+        self.assertFalse(history.clarifications)
 
     def _make_fake_lua55_binaries(self, *, version: str = "Lua 5.5.0") -> tuple[Path, Path]:
         real_lua = shutil.which("lua")
