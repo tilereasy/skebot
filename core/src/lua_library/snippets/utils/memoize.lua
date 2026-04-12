@@ -1,15 +1,17 @@
--- tags: utils, memoize, cache, performance
--- desc: Cache function results by first argument
+-- tags: utils, memoize, cache, pattern
+-- desc: Memoize function results for performance
 
 local function memoize(fn)
+    if type(fn) ~= "function" then
+        return nil
+    end
     local cache = {}
-    return function(arg)
-        if cache[arg] ~= nil then
-            return cache[arg]
+    return function(...)
+        local key = table.concat({...}, "\0")
+        if cache[key] == nil then
+            cache[key] = fn(...)
         end
-        local result = fn(arg)
-        cache[arg] = result
-        return result
+        return cache[key]
     end
 end
 

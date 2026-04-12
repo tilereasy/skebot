@@ -1,11 +1,11 @@
--- tags: validate, empty, nil, check
--- desc: Check if value is nil, empty string, or empty table
+-- tags: validate, empty, table, array
+-- desc: Check if table or array is empty
 
-local function is_empty(val)
-    if val == nil then return true end
-    if type(val) == "string" and val == "" then return true end
-    if type(val) == "table" and next(val) == nil then return true end
-    return false
+local function is_empty(tbl)
+    if tbl == nil or type(tbl) ~= "table" then
+        return true
+    end
+    return next(tbl) == nil
 end
 
 return is_empty
