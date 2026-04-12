@@ -25,6 +25,7 @@ from skebot_core.fingerprints import (
     fingerprint_contract,
     fingerprint_execution_result,
     fingerprint_generated_test_suite,
+    fingerprint_repair_brief,
     fingerprint_review_decision,
     fingerprint_test_plan,
 )
@@ -43,6 +44,7 @@ from skebot_core.schemas import (
     Contract,
     ExecutionResult,
     ExecutionStatus,
+    FailureKind,
     GeneratedTestSuite,
     RepairBrief,
     RegenerationBrief,
@@ -194,7 +196,7 @@ class PipelineOrchestrator:
                         return outcome
                     continue
                 if job.current_stage == WorkflowStage.TEST_PLAN_GENERATION:
-                    outcome = self._run_test_plan_generation(job.id)
+                    outcome = self._run_test_plan_generation(job.id, task)
                     if outcome is not None:
                         return outcome
                     continue
@@ -334,7 +336,7 @@ class PipelineOrchestrator:
         self._abort(job_id, stage=WorkflowStage.CONTRACT_REVIEW, summary=review.summary)
         return self._result(job_id, "review_aborted")
 
-    def _run_test_plan_generation(self, job_id: UUID | str) -> OrchestrationResult | None:
+    def _run_test_plan_generation(self, job_id: UUID | str, task: TaskEnvelope) -> OrchestrationResult | None:
         self._mark_stage_started(job_id, WorkflowStage.TEST_PLAN_GENERATION, "Orchestrator запускает Test Planner")
         contract = self._latest_artifact_model(job_id, self._config.contract_artifact_type, Contract)
         regeneration_brief = self._latest_regeneration_brief(job_id, ReviewArtifactType.TEST_PLAN)
@@ -344,6 +346,42 @@ class PipelineOrchestrator:
             job_id=job_id,
         )
         no_progress = self._detect_test_plan_no_progress(job_id, test_plan, regeneration_brief)
+        if no_progress is not None:
+            counts = self._iteration_counts(job_id)
+            if counts["test_regenerations"] >= 2:
+                # We have now tried to improve the test plan twice (first round produced
+                # the same plan, then we regenerated the contract and tried again — still
+                # the same plan).  Neither the test planner nor a fresh contract broke the
+                # deadlock.  Burning the remaining budget in the regeneration loop produces
+                # no useful output.  Escalate to user clarification so the author can
+                # clarify the expected behaviour for the failing test cases.
+                self._freeze_for_stagnation_clarification(job_id, task, contract)
+                return self._result(job_id, "waiting_user_clarification")
+            # First or second stagnation: try a fresh contract and give the test planner
+            # another shot with different input.  Charge test_regeneration budget — the
+            # root cause is a test_plan issue, not a contract issue.
+            stop_reason = self._schedule_iteration(
+                job_id,
+                loop_kind="test_regeneration",
+                next_stage=WorkflowStage.CONTRACT_BUILD,
+                summary="Тест-план не изменился (no_progress), эскалация к Contract Builder по test_regeneration бюджету",
+                payload={
+                    "test_plan_version": test_plan.version,
+                    "source": "no_progress_guard",
+                    "artifact_fingerprint": no_progress["artifact_fingerprint"],
+                    "review_fingerprint": no_progress["review_fingerprint"],
+                    "loop_kind": "test_regeneration",
+                },
+                abort_payload={
+                    "source": "no_progress_guard",
+                    "artifact_fingerprint": no_progress["artifact_fingerprint"],
+                    "review_fingerprint": no_progress["review_fingerprint"],
+                    "loop_kind": "test_regeneration",
+                },
+            )
+            if stop_reason is not None:
+                return self._result(job_id, stop_reason)
+            return None
         self._transition(
             job_id,
             next_stage=WorkflowStage.TEST_REVIEW,
@@ -352,16 +390,6 @@ class PipelineOrchestrator:
             payload={
                 "test_plan_id": str(test_plan.test_plan_id),
                 "test_plan_version": test_plan.version,
-                **(
-                    {
-                        "source": "no_progress_guard",
-                        "no_progress": True,
-                        "artifact_fingerprint": no_progress["artifact_fingerprint"],
-                        "review_fingerprint": no_progress["review_fingerprint"],
-                    }
-                    if no_progress is not None
-                    else {}
-                ),
             },
         )
         return None
@@ -426,12 +454,30 @@ class PipelineOrchestrator:
     def _run_code_generation(self, job_id: UUID | str, task: TaskEnvelope) -> None:
         self._mark_stage_started(job_id, WorkflowStage.CODE_GENERATION, "Orchestrator запускает Coder по контракту")
         contract = self._latest_artifact_model(job_id, self._config.contract_artifact_type, Contract)
-        candidate = self._coder.generate_from_contract(
-            contract,
-            retrieval_hints=self._retrieval_hints(job_id, task),
-            edit_context=self._contract_edit_context(task, contract),
-            job_id=job_id,
-        )
+        repair_brief = self._latest_repair_brief_for_contract(job_id, contract)
+        if repair_brief is not None:
+            # A prior repair brief exists for this contract (e.g. after TEST_PLAN escalation).
+            # Pass failure context so the coder generates semantically different code instead of
+            # repeating the same output from the same contract.
+            try:
+                latest_candidate = self._latest_artifact_model(job_id, self._config.code_artifact_type, CodeCandidate)
+                edit_context = self._repair_edit_context(latest_candidate)
+            except ArtifactStoreNotFoundError:
+                edit_context = self._contract_edit_context(task, contract)
+            candidate = self._coder.generate_from_repair_brief(
+                repair_brief,
+                contract=contract,
+                retrieval_hints=self._retrieval_hints(job_id, task),
+                edit_context=edit_context,
+                job_id=job_id,
+            )
+        else:
+            candidate = self._coder.generate_from_contract(
+                contract,
+                retrieval_hints=self._retrieval_hints(job_id, task),
+                edit_context=self._contract_edit_context(task, contract),
+                job_id=job_id,
+            )
         self._transition(
             job_id,
             next_stage=WorkflowStage.TEST_GENERATION,
@@ -659,6 +705,24 @@ class PipelineOrchestrator:
             return None
 
         if repair_brief.suspected_root_cause == RootCause.TEST_PLAN:
+            # Create a RegenerationBrief anchored to the current test plan version so that
+            # _detect_test_plan_no_progress() can compare the next generated plan against
+            # this one.  Without this brief the no-progress guard is blind on the
+            # REPAIR_ANALYSIS → TEST_PLAN_GENERATION path and the same identical plan can
+            # be regenerated until test_regeneration budget is exhausted.
+            latest_test_plan = self._latest_artifact_model(job_id, self._config.test_plan_artifact_type, TestPlan)
+            regen_brief = self._build_test_plan_regen_brief_from_repair(
+                job_id=job_id,
+                repair_brief=repair_brief,
+                latest_test_plan=latest_test_plan,
+                execution_result=execution_result,
+            )
+            self._artifact_store.save_artifact(
+                job_id,
+                self._config.regeneration_brief_artifact_type,
+                regen_brief,
+                version=regen_brief.version,
+            )
             stop_reason = self._schedule_iteration(
                 job_id,
                 loop_kind="test_regeneration",
@@ -668,6 +732,7 @@ class PipelineOrchestrator:
                     "repair_brief_version": repair_brief.version,
                     "strategy_level": repair_brief.strategy_level,
                     "loop_kind": "test_regeneration",
+                    "regeneration_brief_id": str(regen_brief.regeneration_brief_id),
                 },
                 abort_payload={
                     "root_cause": repair_brief.suspected_root_cause.value,
@@ -741,6 +806,27 @@ class PipelineOrchestrator:
         )
         repair_no_progress = self._detect_repair_no_progress(job_id, repaired_candidate, repair_brief)
         if repair_no_progress is not None:
+            if repaired_candidate.no_repair_applied:
+                # The LLM explicitly returned no changes.  Routing straight to
+                # REPAIR_ANALYSIS here would recycle the same stale execution result,
+                # causing root_cause to stay at CODE and keeping noop_streak from
+                # reaching the escalation threshold on real data.  Re-execute instead:
+                # this produces a fresh ExecutionResult that REPAIR_ANALYSIS can use
+                # to detect the stuck loop (noop_streak, _guard_stuck_repair_loop) and
+                # escalate correctly to TEST_PLAN or CONTRACT.
+                self._transition(
+                    job_id,
+                    next_stage=WorkflowStage.EXECUTION,
+                    status=AgentEventStatus.PENDING,
+                    summary="Repair вернул no_repair_applied, повторное execution для получения свежих данных анализа",
+                    payload={
+                        "source": "no_progress_guard",
+                        "no_repair_applied": True,
+                        "code_candidate_id": str(repaired_candidate.code_candidate_id),
+                        "code_candidate_version": repaired_candidate.version,
+                    },
+                )
+                return None
             self._transition(
                 job_id,
                 next_stage=WorkflowStage.REPAIR_ANALYSIS,
@@ -1006,6 +1092,20 @@ class PipelineOrchestrator:
             targets.append("Скорректировать логику вычисления выходного значения под контракт и тест-кейсы.")
         if any(token in combined for token in ("missing code for output key", "output block must keep lua wrapper")):
             targets.append("Сохранить все обязательные output binding keys и lua{...}lua wrapper.")
+        assertion_failures = [e for e in execution_result.failures if e.kind == FailureKind.ASSERTION_FAILURE]
+        if assertion_failures and not any(
+            "вычисления выходного" in t or "логику" in t for t in targets
+        ):
+            mismatches = [
+                f"{e.case_id}: ожидалось '{(e.expected or '').strip()}', получено '{(e.actual or '').strip()}'"
+                for e in assertion_failures[:3]
+                if (e.expected or "").strip() or (e.actual or "").strip()
+            ]
+            if mismatches:
+                targets.append(
+                    "Исправить логику вычисления результата — тест обнаружил несоответствие: "
+                    + "; ".join(mismatches)
+                )
         if not targets:
             targets.append(f"Исправить код так, чтобы он удовлетворял контракту и output key {contract.outputs[0].name}.")
         return self._dedupe(targets)
@@ -1030,10 +1130,21 @@ class PipelineOrchestrator:
                 failures.append(f"{entry.case_id}: {entry.message} | stderr: {excerpt[:220]}")
             else:
                 failures.append(f"{entry.case_id}: {entry.message}")
-        failures.extend(
-            f"{entry.case_id}: {entry.actual or entry.expected or entry.kind.value}"
-            for entry in execution_result.failures
-        )
+        for entry in execution_result.failures:
+            expected = (entry.expected or "").strip()
+            actual = (entry.actual or "").strip()
+            if expected and actual:
+                failures.append(
+                    f"{entry.case_id} [{entry.kind.value}]: expected='{expected}', actual='{actual}'"
+                )
+            elif actual:
+                failures.append(f"{entry.case_id} [{entry.kind.value}]: actual='{actual}'")
+            elif expected:
+                failures.append(
+                    f"{entry.case_id} [{entry.kind.value}]: expected='{expected}' (actual not captured)"
+                )
+            else:
+                failures.append(f"{entry.case_id}: {entry.kind.value}")
         return failures or ["suite_bootstrap: execution failed without explicit diagnostics"]
 
     def _repair_do_not_change(self, contract: Contract) -> list[str]:
@@ -1234,6 +1345,97 @@ class PipelineOrchestrator:
             extra={"clarification_id": str(request.clarification_id), "repair_brief_id": str(repair_brief.repair_brief_id)},
         )
 
+    def _freeze_for_stagnation_clarification(
+        self,
+        job_id: UUID | str,
+        task: TaskEnvelope,
+        contract: Contract,
+    ) -> None:
+        """Freeze the job and ask the user for clarification when the test plan cannot
+        be improved even after a contract regeneration.  Unlike _freeze_for_repair_clarification,
+        this does not require a repair brief — it builds questions directly from the most
+        recent execution failures."""
+        try:
+            execution_result = self._latest_execution_result(job_id)
+            questions = self._stagnation_questions_from_execution(execution_result)
+        except ArtifactStoreNotFoundError:
+            questions = ["Уточни ожидаемое поведение для кейсов, на которых pipeline зафиксировал стагнацию."]
+        asked_at = _utcnow()
+        request = ClarificationRequest(
+            clarification_id=uuid4(),
+            task_id=task.task_id,
+            contract_version=contract.version,
+            source_stage=WorkflowStage.TEST_PLAN_GENERATION,
+            asked_by="reviewer",
+            asked_at=asked_at,
+            questions=questions,
+            blocking=True,
+        )
+        self._artifact_store.create_clarification_request(
+            job_id,
+            task_id=task.task_id,
+            contract_version=contract.version,
+            source_stage=WorkflowStage.TEST_PLAN_GENERATION,
+            questions=questions,
+            asked_by="reviewer",
+            blocking=True,
+            clarification_id=request.clarification_id,
+            created_at=asked_at,
+        )
+        self._artifact_store.save_artifact(job_id, self._config.clarification_artifact_type, request)
+        self._artifact_store.update_job(
+            job_id,
+            status=AgentEventStatus.WAITING_USER_CLARIFICATION,
+            current_stage=WorkflowStage.USER_CLARIFICATION,
+        )
+        self._artifact_store.append_event(
+            job_id,
+            stage=WorkflowStage.USER_CLARIFICATION,
+            status=AgentEventStatus.WAITING_USER_CLARIFICATION,
+            summary="Test plan стагнирует после смены контракта — pipeline запрашивает уточнения",
+            payload={"clarification_id": str(request.clarification_id), "source": "test_plan_stagnation_guard"},
+        )
+        job = self._artifact_store.get_job(job_id)
+        self._print_stage_trace(
+            event="waiting_user_clarification",
+            job_id=job.id,
+            stage=WorkflowStage.USER_CLARIFICATION,
+            status=AgentEventStatus.WAITING_USER_CLARIFICATION,
+            iteration_count=job.iteration_count,
+            summary="Test plan стагнирует после смены контракта — pipeline запрашивает уточнения",
+            extra={"clarification_id": str(request.clarification_id), "source": "test_plan_stagnation_guard"},
+        )
+
+    def _stagnation_questions_from_execution(self, execution_result: ExecutionResult) -> list[str]:
+        """Build user-facing clarification questions from execution failures when the
+        pipeline cannot automatically improve the code or the test plan."""
+        questions: list[str] = []
+        if execution_result.failures:
+            questions.append(
+                "Код сгенерирован, но следующие тест-кейсы стабильно не проходят "
+                "и план тестов не может быть улучшен автоматически. "
+                "Уточни ожидаемое поведение для каждого:"
+            )
+            for failure in execution_result.failures[:4]:
+                expected = (failure.expected or "").strip()
+                actual = (failure.actual or "").strip()
+                questions.append(
+                    f"Кейс {failure.case_id} ({failure.kind.value}): "
+                    f"ожидалось «{expected}», получено «{actual}»"
+                )
+        elif execution_result.runtime_errors:
+            questions.append(
+                "Код сгенерирован, но возникают ошибки времени выполнения. "
+                "Уточни ожидаемое поведение при сбоях:"
+            )
+            for error in execution_result.runtime_errors[:3]:
+                questions.append(f"Кейс {error.case_id}: {(error.message or '').strip()[:160]}")
+        if not questions:
+            questions.append(
+                "Уточни ожидаемое поведение для кейсов, на которых pipeline зафиксировал стагнацию."
+            )
+        return questions
+
     def _ensure_session(self, task: TaskEnvelope) -> None:
         try:
             self._artifact_store.get_session(task.session_id)
@@ -1252,6 +1454,25 @@ class PipelineOrchestrator:
         if not executions:
             raise ArtifactStoreNotFoundError(f"Execution history for job {job_id} was not found")
         return ExecutionResult.model_validate(executions[-1].payload_json)
+
+    def _latest_repair_brief_for_contract(
+        self,
+        job_id: UUID | str,
+        contract: Contract,
+    ) -> RepairBrief | None:
+        """Return the most recent repair brief whose contract_id matches the current contract.
+
+        Used by _run_code_generation() to detect that a prior failure exists for this
+        contract so the coder can generate semantically different code instead of repeating
+        the same output from an unchanged contract prompt.
+        """
+        try:
+            repair_brief = self._latest_artifact_model(job_id, self._config.repair_brief_artifact_type, RepairBrief)
+        except ArtifactStoreNotFoundError:
+            return None
+        if repair_brief.contract_id != contract.contract_id:
+            return None
+        return repair_brief
 
     def _latest_regeneration_brief(
         self,
@@ -1296,6 +1517,102 @@ class PipelineOrchestrator:
         if type_hint is Any:
             return payload
         return type_hint.model_validate(payload)
+
+    def _build_test_plan_regen_brief_from_repair(
+        self,
+        *,
+        job_id: UUID | str,
+        repair_brief: RepairBrief,
+        latest_test_plan: TestPlan,
+        execution_result: ExecutionResult | None = None,
+    ) -> RegenerationBrief:
+        """Build a RegenerationBrief when REPAIR_ANALYSIS escalates to TEST_PLAN.
+
+        This brief serves two purposes:
+        1. Anchors _detect_test_plan_no_progress() — it can compare the next plan
+           against the current one and fire if the planner produces an identical plan.
+        2. Carries oracle-specific guidance so the test planner can fix the root cause:
+           when repair loop escalates here, the code is considered stable and the test
+           oracle expectations must be corrected to match actual code behavior.
+        """
+        artifact_fingerprint = fingerprint_test_plan(latest_test_plan)
+        review_fingerprint = fingerprint_repair_brief(repair_brief)
+        required_changes = self._test_plan_regen_required_changes(repair_brief, execution_result)
+        do_not_repeat = self._test_plan_regen_do_not_repeat(repair_brief)
+        return RegenerationBrief(
+            regeneration_brief_id=uuid4(),
+            version=self._next_artifact_version(job_id, self._config.regeneration_brief_artifact_type),
+            target_artifact_type=ReviewArtifactType.TEST_PLAN,
+            target_artifact_version=latest_test_plan.version,
+            source_stage=WorkflowStage.REPAIR_ANALYSIS,
+            trigger_review_id=repair_brief.repair_brief_id,
+            reason_codes=["repair_escalation_to_test_plan"],
+            missing_requirements=required_changes,
+            artifact_fingerprint=artifact_fingerprint,
+            review_fingerprint=review_fingerprint,
+            strategy_level=repair_brief.strategy_level,
+            required_changes=required_changes,
+            do_not_repeat=do_not_repeat,
+        )
+
+    def _test_plan_regen_required_changes(
+        self,
+        repair_brief: RepairBrief,
+        execution_result: ExecutionResult | None,
+    ) -> list[str]:
+        """Build oracle-aligned required_changes for test plan regeneration from repair loop.
+
+        When the repair loop escalates to TEST_PLAN the code candidate is considered
+        stable.  The test oracle expectations must be corrected to match actual code
+        behavior — the test planner must NOT add more of the same failing cases.
+        """
+        changes: list[str] = [
+            "Скорректировать oracle-ожидания для failing test cases — они должны "
+            "соответствовать реальному поведению кода, а не гипотетическим требованиям."
+        ]
+        if execution_result is not None:
+            for entry in execution_result.failures[:4]:
+                expected = (entry.expected or "").strip()
+                actual = (entry.actual or "").strip()
+                if expected and actual:
+                    changes.append(
+                        f"Кейс {entry.case_id}: oracle ожидал «{expected}», "
+                        f"код вернул «{actual}» — "
+                        "исправить expected_observable или удалить кейс, если oracle некорректен."
+                    )
+                elif expected:
+                    changes.append(
+                        f"Кейс {entry.case_id}: oracle ожидал «{expected}» "
+                        "(actual не зафиксирован) — проверить корректность expected_observable."
+                    )
+        elif repair_brief.affected_case_ids:
+            changes.append(
+                "Кейсы " + ", ".join(repair_brief.affected_case_ids[:4]) + " стабильно не проходят — "
+                "пересмотреть их oracle type и expected_observable так, "
+                "чтобы они соответствовали контракту и реальному поведению кода."
+            )
+        return self._dedupe(changes)
+
+    def _test_plan_regen_do_not_repeat(self, repair_brief: RepairBrief) -> list[str]:
+        """Build do_not_repeat list for test plan regeneration from repair escalation.
+
+        Tells the test planner which oracle patterns caused the mismatch so they are
+        not reproduced verbatim.
+        """
+        patterns: list[str] = []
+        for case_id in repair_brief.affected_case_ids[:4]:
+            patterns.append(f"Не повторять oracle кейса {case_id} без исправления expected_observable.")
+        # For code_extension tasks context.* paths are code-gen API params only —
+        # they do not exist in the Lua runtime.  Guard against tests that treat them
+        # as wf.vars runtime paths.
+        context_paths = [p for p in repair_brief.suspected_input_paths if p.startswith("context.")]
+        if context_paths:
+            paths_str = ", ".join(f"`{p}`" for p in context_paths[:3])
+            patterns.append(
+                f"Не использовать {paths_str} как runtime wf.vars путь в input_setup — "
+                "эти пути доступны только backend как параметры API code generation, не в Lua runtime."
+            )
+        return self._dedupe(patterns)
 
     def _build_regeneration_brief(
         self,
