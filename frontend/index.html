@@ -130,17 +130,37 @@ return wf.vars.emails[#wf.vars.emails]</textarea>
 
     <div class="divider-h" id="divH"></div>
 
-    <!-- OUTPUT PANEL -->
-    <div class="panel panel-output" id="outputPanel">
-      <div class="panel-header">
-        <span class="panel-title">Вывод</span>
-        <span class="badge badge-ok" id="outputBadge">JSON</span>
-      </div>
-      <div class="panel-body">
-        <div class="output-content" id="outputContent">
-          <span class="out-dim">-- нажми ▶ Запустить</span>
+    <!-- BOTTOM ROW: Вывод + Мысли агента -->
+    <div class="bottom-row" id="bottomRow">
+
+      <!-- OUTPUT PANEL -->
+      <div class="panel panel-output" id="outputPanel">
+        <div class="panel-header">
+          <span class="panel-title">Вывод</span>
+          <span class="badge badge-ok" id="outputBadge">JSON</span>
+        </div>
+        <div class="panel-body">
+          <div class="output-content" id="outputContent">
+            <span class="out-dim">-- нажми ▶ Запустить</span>
+          </div>
         </div>
       </div>
+
+      <div class="divider-v" id="divVO"></div>
+
+      <!-- THOUGHTS PANEL -->
+      <div class="panel panel-thoughts" id="thoughtsPanel">
+        <div class="panel-header">
+          <span class="panel-title">Мысли агента</span>
+          <span class="badge badge-lua" id="thoughtsBadge" style="display:none">live</span>
+        </div>
+        <div class="panel-body">
+          <div class="thoughts-content" id="thoughtsContent">
+            <span class="out-dim">-- запусти генерацию в чате</span>
+          </div>
+        </div>
+      </div>
+
     </div>
 
   </div>

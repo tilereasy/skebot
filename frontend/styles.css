@@ -33,7 +33,7 @@ html,body { height:100%; font-family:var(--font); background:var(--bg0); color:v
 /* PANELS */
 .panel { background:var(--bg1); border:1px solid var(--border); border-radius:var(--radius); display:flex; flex-direction:column; overflow:hidden; animation:fadeUp .22s ease both; min-height:0; min-width:0; }
 @keyframes fadeUp { from{opacity:0;transform:translateY(6px)} to{opacity:1;transform:none} }
-.panel-ctx    { flex:none; height:150px; animation-delay:0s; }
+.panel-ctx    { flex:none; height:220px; animation-delay:0s; }
 .panel-editor { flex:3; animation-delay:.05s; }
 .panel-output { flex:1; animation-delay:.1s; }
 .panel-output.collapsed { flex:0; min-height:0; overflow:hidden; border:none; }
@@ -177,3 +177,25 @@ html,body { height:100%; font-family:var(--font); background:var(--bg0); color:v
 ::-webkit-scrollbar { width:4px; height:4px; }
 ::-webkit-scrollbar-track { background:transparent; }
 ::-webkit-scrollbar-thumb { background:var(--bg4); border-radius:2px; }
+
+/* BOTTOM ROW (Вывод + Мысли агента) */
+.bottom-row { display:flex; flex-direction:row; flex:1; min-height:0; gap:0; }
+.panel-thoughts { flex:1; animation-delay:.12s; }
+
+/* THOUGHTS PANEL CONTENT */
+.thoughts-content { flex:1; min-height:0; padding:10px 14px; font-size:11px; line-height:1.8; overflow-y:auto; display:flex; flex-direction:column; gap:2px; }
+
+/* EVENT ITEMS */
+.event-item { display:flex; gap:8px; align-items:flex-start; padding:5px 0; border-bottom:1px solid var(--border); }
+.event-item:last-child { border-bottom:none; }
+.event-icon { font-size:13px; flex-shrink:0; width:14px; text-align:center; margin-top:1px; line-height:1.4; }
+.event-icon.ev-ok       { color:#34d399; }
+.event-icon.ev-fail     { color:#f87171; }
+.event-icon.ev-progress { color:var(--accent); }
+.event-icon.ev-pending  { color:var(--text3); }
+.event-icon.ev-wait     { color:#fbbf24; }
+.event-body { flex:1; min-width:0; }
+.event-header { display:flex; justify-content:space-between; align-items:baseline; gap:4px; margin-bottom:1px; }
+.event-stage { font-size:9px; font-family:var(--head); letter-spacing:.08em; color:var(--text2); text-transform:uppercase; }
+.event-time  { font-size:10px; color:var(--text3); flex-shrink:0; }
+.event-summary { font-size:11px; color:var(--text); word-break:break-word; }

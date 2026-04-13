@@ -7,14 +7,18 @@ const outputPanel   = document.getElementById('outputPanel');
 const outputToggle  = document.getElementById('outputToggle');
 const divH          = document.getElementById('divH');
 const divV          = document.getElementById('divV');
+const divVO         = document.getElementById('divVO');
 const divCtxEditor  = document.getElementById('divCtxEditor');
 const leftCol       = document.getElementById('leftCol');
 const rightCol      = document.getElementById('rightCol');
 const editorPanel   = document.getElementById('editorPanel');
 const ctxPanel      = document.getElementById('ctxPanel');
+const bottomRow     = document.getElementById('bottomRow');
+const thoughtsPanel = document.getElementById('thoughtsPanel');
 let outputVisible   = true;
 let fengariReady    = false;
-let snippetsCache = null;
+let snippetsCache   = null;
+let lastJobId       = null;
 /* ══════════════════════════════
    SETTINGS ENGINE
 ══════════════════════════════ */
@@ -226,24 +230,49 @@ divCtxEditor.addEventListener('mousedown', e => {
   document.addEventListener('mouseup', onUp);
 });
 
-/* ── RESIZE: editor / output ── */
+/* ── RESIZE: editor / bottom-row ── */
 divH.addEventListener('mousedown', e => {
   e.preventDefault();
   divH.classList.add('active');
   const startY   = e.clientY;
   const startEd  = editorPanel.getBoundingClientRect().height;
-  const startOut = outputPanel.getBoundingClientRect().height;
+  const startOut = bottomRow.getBoundingClientRect().height;
   const total    = startEd + startOut;
   const onMove = e => {
     const dy  = e.clientY - startY;
     const edH = Math.max(80, Math.min(total - 60, startEd + dy));
     editorPanel.style.flex = 'none';
     editorPanel.style.height = edH + 'px';
-    outputPanel.style.flex = 'none';
-    outputPanel.style.height = (total - edH) + 'px';
+    bottomRow.style.flex = 'none';
+    bottomRow.style.height = (total - edH) + 'px';
   };
   const onUp = () => {
     divH.classList.remove('active');
+    document.removeEventListener('mousemove', onMove);
+    document.removeEventListener('mouseup', onUp);
+  };
+  document.addEventListener('mousemove', onMove);
+  document.addEventListener('mouseup', onUp);
+});
+
+/* ── RESIZE: output / thoughts ── */
+divVO.addEventListener('mousedown', e => {
+  e.preventDefault();
+  divVO.classList.add('active');
+  const startX    = e.clientX;
+  const startOutW = outputPanel.getBoundingClientRect().width;
+  const startThW  = thoughtsPanel.getBoundingClientRect().width;
+  const total     = startOutW + startThW;
+  const onMove = e => {
+    const dx   = e.clientX - startX;
+    const outW = Math.max(100, Math.min(total - 100, startOutW + dx));
+    outputPanel.style.flex  = 'none';
+    outputPanel.style.width = outW + 'px';
+    thoughtsPanel.style.flex  = 'none';
+    thoughtsPanel.style.width = (total - outW) + 'px';
+  };
+  const onUp = () => {
+    divVO.classList.remove('active');
     document.removeEventListener('mousemove', onMove);
     document.removeEventListener('mouseup', onUp);
   };
@@ -281,14 +310,14 @@ function toggleOutput() {
   outputVisible = !outputVisible;
   outputToggle.classList.toggle('on', outputVisible);
   if (outputVisible) {
-    outputPanel.style.display = '';
+    bottomRow.style.display = '';
     divH.style.display = '';
-    outputPanel.style.flex = '';
-    outputPanel.style.height = '';
+    bottomRow.style.flex = '';
+    bottomRow.style.height = '';
     editorPanel.style.flex = '';
     editorPanel.style.height = '';
   } else {
-    outputPanel.style.display = 'none';
+    bottomRow.style.display = 'none';
     divH.style.display = 'none';
   }
 }
@@ -500,70 +529,101 @@ async function sendMsg() {
   chatInput.disabled = true;
 
   appendMsg('user', val);
+  const aiDiv = appendMsg('ai', '<span class="out-dim">⟳ pipeline запущен...</span>', true);
 
-  /* streaming placeholder */
-  const aiDiv = appendMsg('ai', '<span class="out-dim">...</span>', true);
+  /* show loading state in thoughts panel */
+  const thoughtsContent = document.getElementById('thoughtsContent');
+  if (thoughtsContent) {
+    thoughtsContent.innerHTML = '<span class="out-dim">⟳ ожидание событий...</span>';
+    document.getElementById('thoughtsBadge').style.display = '';
+  }
 
   try {
     abortController = new AbortController();
     document.getElementById('stopBtn').style.display = '';
 
-    const res = await fetch(API_BASE + '/api/chat', {
+    const ctx = buildContext();
+    const payload = {
+      task_id: crypto.randomUUID(),
+      session_id: crypto.randomUUID(),
+      created_at: new Date().toISOString(),
+      language: 'ru',
+      mode: 'lowcode_binding',
+      user_prompt: val,
+      context: {
+        existing_code: ctx.code || null,
+        runtime_payload: ctx.wf_context || null,
+        files: [],
+        clarification_history: []
+      },
+      ui_settings: {
+        show_contract: true,
+        show_test_plan: true,
+        show_stage_summaries: true,
+        auto_execute_tests: true,
+        auto_repair: true,
+        enable_retrieval: true,
+        generate_md_explanation: false
+      }
+    };
+
+    const res = await fetch(API_BASE + '/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: abortController.signal,
-      body: JSON.stringify({
-        message: val,
-        ...buildContext()
-      })
+      body: JSON.stringify(payload)
     });
 
-    if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + res.statusText);
-
-    const ct = res.headers.get('content-type') || '';
-
-    if (ct.includes('text/event-stream') || ct.includes('text/plain')) {
-      /* streaming SSE / plain text */
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let full = '';
-      aiDiv.innerHTML = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const chunk = decoder.decode(value, { stream: true });
-        /* handle SSE data: lines */
-        const lines = chunk.split('\n');
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const data = line.slice(6);
-            if (data === '[DONE]') break;
-            try { full += JSON.parse(data).content ?? data; }
-            catch { full += data; }
-          } else if (!line.startsWith(':') && line.trim()) {
-            full += chunk; break;
-          }
-        }
-        aiDiv.innerHTML = renderAiMsg(full);
-        document.getElementById('chatMessages').scrollTop = 99999;
-      }
-      aiDiv.innerHTML = renderAiMsg(full);
-    } else {
-      /* plain JSON */
-      const data = await res.json();
-      const text = data.content ?? data.message ?? data.response ?? JSON.stringify(data);
-      aiDiv.innerHTML = renderAiMsg(text);
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw new Error('HTTP ' + res.status + ': ' + errText);
     }
+
+    const data = await res.json();
+    lastJobId = data.job_id;
+
+    /* put generated code into editor tabs */
+    if (data.code) {
+      try {
+        const parsed = JSON.parse(data.code);
+        const firstVal = Object.values(parsed)[0];
+        if (typeof firstVal === 'string') {
+          const match = firstVal.match(/^lua\{([\s\S]*)\}lua$/);
+          if (match) document.getElementById('editorTextarea').value = match[1];
+        }
+        const jsonKey = Object.keys(parsed)[0] || 'result';
+        const luaBody = (typeof firstVal === 'string' ? firstVal : JSON.stringify(firstVal))
+          .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+        document.getElementById('jsonOutput').innerHTML =
+          `<span style="color:var(--text2)">{</span><br>` +
+          `&nbsp;&nbsp;<span class="jk">"${escHtml(jsonKey)}"</span><span style="color:var(--text2)">: </span><span class="jl">"${luaBody}"</span><br>` +
+          `<span style="color:var(--text2)">}</span>`;
+      } catch(e) { /* raw code string */ }
+    }
+
+    /* build AI message */
+    const suggestions = data.suggestions || [];
+    let text = suggestions.length > 0
+      ? suggestions.join('\n')
+      : data.status === 'completed'
+        ? 'Готово! Код сгенерирован.'
+        : `Статус: ${data.status}\nПричина: ${data.stop_reason}`;
+    aiDiv.innerHTML = renderAiMsg(text);
+
+    /* load events */
+    if (data.job_id) fetchJobEvents(data.job_id);
 
   } catch(e) {
     if (e.name === 'AbortError') {
       aiDiv.innerHTML += '<br><span class="out-dim">-- остановлено</span>';
+      if (thoughtsContent) thoughtsContent.innerHTML = '<span class="out-dim">-- остановлено</span>';
     } else {
       aiDiv.innerHTML =
         `<span style="color:#f87171">Ошибка: ${escHtml(e.message)}</span><br>` +
         `<span class="out-dim">Убедись что бэкенд запущен на ${escHtml(API_BASE)}</span>`;
+      if (thoughtsContent) thoughtsContent.innerHTML = `<span style="color:#f87171">-- ${escHtml(e.message)}</span>`;
     }
+    if (thoughtsContent) document.getElementById('thoughtsBadge').style.display = 'none';
   }
 
   aiDiv.removeAttribute('id');
@@ -571,6 +631,78 @@ async function sendMsg() {
   chatInput.focus();
   abortController = null;
   document.getElementById('stopBtn').style.display = 'none';
+}
+
+async function fetchJobEvents(jobId) {
+  const thoughtsContent = document.getElementById('thoughtsContent');
+  if (!thoughtsContent) return;
+  try {
+    const res = await fetch(API_BASE + '/jobs/' + jobId + '/history');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    const events = data.events || [];
+    document.getElementById('thoughtsBadge').style.display = 'none';
+    if (events.length === 0) {
+      thoughtsContent.innerHTML = '<span class="out-dim">-- нет событий для этого job</span>';
+      return;
+    }
+    thoughtsContent.innerHTML = events.map(renderEvent).join('');
+    thoughtsContent.scrollTop = thoughtsContent.scrollHeight;
+  } catch(e) {
+    thoughtsContent.innerHTML = `<span style="color:#f87171">Ошибка загрузки событий: ${escHtml(e.message)}</span>`;
+    document.getElementById('thoughtsBadge').style.display = 'none';
+  }
+}
+
+function renderEvent(ev) {
+  const stageLabel = {
+    task_intake:          'Приём задачи',
+    contract_build:       'Контракт',
+    contract_review:      'Ревью контракта',
+    code_generation:      'Генерация кода',
+    test_plan_generation: 'Тест-план',
+    test_review:          'Ревью тест-плана',
+    test_generation:      'Генерация тестов',
+    execution:            'Выполнение',
+    repair_analysis:      'Анализ ошибок',
+    repair_generation:    'Исправление',
+    user_clarification:   'Уточнение',
+    completed:            'Завершено',
+  };
+  const statusClass = {
+    pending:                    'ev-pending',
+    in_progress:                'ev-progress',
+    completed:                  'ev-ok',
+    failed:                     'ev-fail',
+    waiting_user:               'ev-wait',
+    waiting_user_clarification: 'ev-wait',
+    aborted:                    'ev-fail',
+  };
+  const statusIcon = {
+    pending:                    '○',
+    in_progress:                '◐',
+    completed:                  '●',
+    failed:                     '✕',
+    waiting_user:               '?',
+    waiting_user_clarification: '?',
+    aborted:                    '✕',
+  };
+  const stage = stageLabel[ev.stage] || ev.stage;
+  const cls   = statusClass[ev.status] || 'ev-pending';
+  const icon  = statusIcon[ev.status]  || '·';
+  const time  = ev.created_at
+    ? new Date(ev.created_at).toLocaleTimeString('ru-RU', { hour:'2-digit', minute:'2-digit', second:'2-digit' })
+    : '';
+  return `<div class="event-item">` +
+    `<span class="event-icon ${cls}">${icon}</span>` +
+    `<div class="event-body">` +
+      `<div class="event-header">` +
+        `<span class="event-stage">${escHtml(stage)}</span>` +
+        `<span class="event-time">${escHtml(time)}</span>` +
+      `</div>` +
+      `<div class="event-summary">${escHtml(ev.summary)}</div>` +
+    `</div>` +
+  `</div>`;
 }
 
 function renderAiMsg(text) {
