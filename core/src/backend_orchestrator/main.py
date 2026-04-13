@@ -211,3 +211,24 @@ async def answer_clarification(
         "current_stage": job.current_stage.value,
         "task_envelope": updated_task.model_dump(mode="json"),
     }
+
+
+@app.get("/lua/library/categories")
+async def get_categories():
+    return {"categories": ["arrays", "datetime", "files", "math", "strings", "tables", "utils", "validation", "wf"]}
+
+@app.get("/lua/library/category/{category}")
+async def get_category(category: str):
+    from pathlib import Path
+    snippets_dir = Path("/app/src/lua_library/snippets") / category
+    
+    if not snippets_dir.exists():
+        return []
+    
+    items = []
+    for lua_file in snippets_dir.glob("*.lua"):
+        name = lua_file.stem
+        code = lua_file.read_text(encoding='utf-8')
+        items.append({"name": name, "code": code})
+    
+    return items

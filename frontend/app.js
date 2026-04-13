@@ -14,7 +14,7 @@ const editorPanel   = document.getElementById('editorPanel');
 const ctxPanel      = document.getElementById('ctxPanel');
 let outputVisible   = true;
 let fengariReady    = false;
-
+let snippetsCache = null;
 /* ══════════════════════════════
    SETTINGS ENGINE
 ══════════════════════════════ */
@@ -31,6 +31,24 @@ let cfg = {
   radius: 14,
   editorSize: 12,
 };
+
+async function loadSnippets() {
+  try {
+    const cats = await (await fetch(API_BASE + '/lua/library/categories')).json();
+    const all = {};
+    for (const cat of cats.categories) {
+      const items = await (await fetch(API_BASE + '/lua/library/category/' + cat)).json();
+      for (const s of items) {
+        all[cat + '/' + s.name] = s.code;  // ключ "arrays/filter"
+        all[s.name] = s.code;              // короткий ключ "filter"
+      }
+    }
+    snippetsCache = all;
+  } catch(e) {
+    console.warn('snippets not loaded:', e);
+    snippetsCache = {};
+  }
+}
 
 function loadSettings() {
   try {
@@ -355,6 +373,12 @@ function runCode() {
           }
         }).join('\n');
       };
+      if (snippetsCache) {
+        for (const [modName, modCode] of Object.entries(snippetsCache)) {
+          const preloadScript = `package.preload["${modName}"] = (function() ${modCode} end)`;
+          lauxlib.luaL_dostring(L, to_luastring(preloadScript));
+        }
+      }
 
       const setupScript =
         `wf = {}\n` +
@@ -572,3 +596,4 @@ document.addEventListener('keydown', e => {
 
 /* init */
 loadSettings();
+loadSnippets();

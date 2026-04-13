@@ -352,8 +352,7 @@ class ExecutorService:
     ) -> CommandOutcome:
         try:
             env = os.environ.copy()
-            env["LUA_PATH"] = "/core/src/lua_library/snippets/?.lua;/app/src/lua_library/snippets/?/?.lua;;"
-
+            env["LUA_PATH"] = "/core/src/lua_library/snippets/?.lua;/core/src/lua_library/snippets/?/?.lua;;"
             completed = subprocess.run(
                 command,
                 cwd=cwd,
