@@ -1,6 +1,9 @@
-FROM alpine:3.20
+FROM python:3.12-slim
 
-RUN addgroup -S skebot && adduser -S -G skebot skebot
-USER skebot
+WORKDIR /app
 
-CMD ["sh", "-c", "echo 'Hello from skebot frontend placeholder'; while true; do sleep 3600; done"]
+COPY . .
+
+EXPOSE 3000
+
+CMD ["python", "-m", "http.server", "3000"]
