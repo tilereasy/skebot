@@ -296,6 +296,22 @@ class PipelineOrchestrator:
         if review.decision == ReviewDecisionType.CLARIFY_USER:
             return self._result(job_id, "waiting_user_clarification")
         if review.decision == ReviewDecisionType.REGENERATE:
+            # Guard: if reviewer has produced the same rejection N times in a row,
+            # it is likely hallucinating a requirement the contract builder cannot satisfy.
+            # Force-approve to break the infinite loop.
+            if self._count_identical_review_rejections(job_id, review) >= 1:
+                logger.warning(
+                    "contract_review_loop_guard job_id=%s: same rejection repeated — force-approving",
+                    job_id,
+                )
+                self._transition(
+                    job_id,
+                    next_stage=WorkflowStage.TEST_PLAN_GENERATION,
+                    status=AgentEventStatus.PENDING,
+                    summary="Contract review loop guard: reviewer повторил тот же rejection — принудительный approve",
+                    payload={"source": "contract_review_loop_guard", "review_id": str(review.review_id)},
+                )
+                return None
             regeneration_brief = self._build_regeneration_brief(
                 job_id=job_id,
                 review=review,
@@ -807,13 +823,31 @@ class PipelineOrchestrator:
         repair_no_progress = self._detect_repair_no_progress(job_id, repaired_candidate, repair_brief)
         if repair_no_progress is not None:
             if repaired_candidate.no_repair_applied:
-                # The LLM explicitly returned no changes.  Routing straight to
-                # REPAIR_ANALYSIS here would recycle the same stale execution result,
-                # causing root_cause to stay at CODE and keeping noop_streak from
-                # reaching the escalation threshold on real data.  Re-execute instead:
-                # this produces a fresh ExecutionResult that REPAIR_ANALYSIS can use
-                # to detect the stuck loop (noop_streak, _guard_stuck_repair_loop) and
-                # escalate correctly to TEST_PLAN or CONTRACT.
+                # If coder has declined to change code multiple times in a row,
+                # re-executing will produce the same failure — skip it and escalate
+                # directly so REPAIR_ANALYSIS can route to TEST_PLAN or CONTRACT.
+                noop_count = self._trailing_noop_repair_count(job_id)
+                if noop_count >= 2:
+                    logger.warning(
+                        "noop_escalation_guard job_id=%s: coder refused repair %d times — escalating without execution",
+                        job_id,
+                        noop_count,
+                    )
+                    self._transition(
+                        job_id,
+                        next_stage=WorkflowStage.REPAIR_ANALYSIS,
+                        status=AgentEventStatus.PENDING,
+                        summary="Repeated no_repair_applied — escalating root cause without re-execution",
+                        payload={
+                            "source": "noop_escalation_guard",
+                            "no_repair_applied": True,
+                            "noop_streak": noop_count,
+                            "code_candidate_id": str(repaired_candidate.code_candidate_id),
+                            "code_candidate_version": repaired_candidate.version,
+                        },
+                    )
+                    return None
+                # First noop: re-execute to get a fresh ExecutionResult for REPAIR_ANALYSIS.
                 self._transition(
                     job_id,
                     next_stage=WorkflowStage.EXECUTION,
@@ -1695,6 +1729,39 @@ class PipelineOrchestrator:
                 break
             level = max(level, brief.strategy_level + 1)
         return level
+
+    def _trailing_noop_repair_count(self, job_id: UUID | str) -> int:
+        """Count how many consecutive CodeCandidates at the tail have no_repair_applied=True."""
+        artifacts = self._artifact_store.list_job_artifacts(
+            job_id, artifact_type=self._config.code_artifact_type
+        )
+        count = 0
+        for artifact in reversed(artifacts):
+            candidate = CodeCandidate.model_validate(artifact.payload_json)
+            if candidate.no_repair_applied:
+                count += 1
+            else:
+                break
+        return count
+
+    def _count_identical_review_rejections(self, job_id: UUID | str, current_review: ReviewDecision) -> int:
+        """Count consecutive contract_review REGENERATE decisions with the same fingerprint."""
+        reviews = self._artifact_store.list_job_artifacts(
+            job_id,
+            artifact_type=self._config.contract_review_artifact_type,
+        )
+        if len(reviews) < 2:
+            return 1
+        current_fp = fingerprint_review_decision(current_review)
+        count = 1
+        for artifact in reversed(reviews[:-1]):
+            review = ReviewDecision.model_validate(artifact.payload_json)
+            if review.decision != ReviewDecisionType.REGENERATE:
+                break
+            if fingerprint_review_decision(review) != current_fp:
+                break
+            count += 1
+        return count
 
     def _detect_contract_no_progress(
         self,

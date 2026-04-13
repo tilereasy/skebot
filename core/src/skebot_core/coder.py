@@ -125,6 +125,18 @@ class Coder:
                 retrieval_refs=retrieval_hints,
             )
 
+        # Post-LLM validation: detect hallucinated field patterns and fall back to heuristic
+        if self._code_has_hallucinated_fields(draft.code, contract):
+            logger.warning(
+                "coder_hallucination_guard contract_id=%s: LLM code uses fields not in data, falling back to heuristic",
+                contract.contract_id,
+            )
+            draft = CodeCandidateDraft(
+                code=self._heuristic_code_from_contract(contract, edit_context),
+                interface_summary=InterfaceSummary(output_binding_keys=self._target_output_keys(contract, edit_context)),
+                retrieval_refs=retrieval_hints,
+            )
+
         candidate = self._normalize_candidate(
             code=draft.code,
             interface_summary=draft.interface_summary,
@@ -200,6 +212,20 @@ class Coder:
                     output_binding_keys=self._target_output_keys(contract, edit_context)
                     if contract is not None
                     else (self._output_keys_from_original_code(edit_context.original_code) or ["result"])
+                ),
+                retrieval_refs=retrieval_hints,
+            )
+
+        # Post-LLM validation for repair: detect hallucinated fields
+        if contract is not None and self._code_has_hallucinated_fields(draft.code, contract):
+            logger.warning(
+                "coder_repair_hallucination_guard repair_brief_id=%s: falling back to heuristic",
+                repair_brief.repair_brief_id,
+            )
+            draft = CodeCandidateDraft(
+                code=self._heuristic_code_from_contract(contract, edit_context),
+                interface_summary=InterfaceSummary(
+                    output_binding_keys=self._target_output_keys(contract, edit_context)
                 ),
                 retrieval_refs=retrieval_hints,
             )
@@ -410,6 +436,30 @@ class Coder:
                 self._build_aggregation_lua(contract),
                 self._lua_shape(contract),
             )
+        if task_type == "grouping":
+            return self._render_lowcode_payload(
+                output_key,
+                self._build_grouping_lua(contract),
+                "statement_block",
+            )
+        if task_type == "merge_dedup":
+            return self._render_lowcode_payload(
+                output_key,
+                self._build_merge_dedup_lua(contract),
+                "statement_block",
+            )
+        if task_type == "string_split":
+            return self._render_lowcode_payload(
+                output_key,
+                self._build_string_split_lua(contract),
+                "statement_block",
+            )
+        if task_type == "boolean_comparison":
+            return self._render_lowcode_payload(
+                output_key,
+                self._build_boolean_comparison_lua(contract),
+                "return_expression",
+            )
         return self._render_lowcode_payload(
             output_key,
             self._build_extraction_lua(contract),
@@ -503,6 +553,19 @@ class Coder:
     def _build_filtering_lua(self, contract: Contract) -> str:
         input_item = contract.inputs[0]
         source = input_item.path
+        # Extract filter_field from constraints to generate correct condition
+        filter_fields = self._constraint_value(contract, "filter_field:")
+        if filter_fields:
+            fields = [f.strip() for f in filter_fields.split("|") if f.strip()]
+            if len(fields) == 1:
+                condition = f"item['{fields[0]}']"
+            else:
+                # OR logic: include if any filter field is non-empty/non-nil
+                parts = [f"(item['{f}'] ~= nil and item['{f}'] ~= '' and item['{f}'] ~= 0 and item['{f}'] ~= false)" for f in fields]
+                condition = " or ".join(parts)
+        else:
+            # Fallback: try to get field from sample data or use first boolean field
+            condition = self._infer_filter_condition(contract)
         return "\n".join(
             [
                 f"local source = {source}",
@@ -510,7 +573,7 @@ class Coder:
                 "local result = _utils.array.new()",
                 "for i = 1, #source do",
                 "  local item = source[i]",
-                "  if item and item.active then",
+                f"  if item and ({condition}) then",
                 "    result[#result + 1] = item",
                 "  end",
                 "end",
@@ -518,6 +581,19 @@ class Coder:
                 "return result",
             ]
         )
+
+    def _infer_filter_condition(self, contract: Contract) -> str:
+        """Infer filter condition from sample data when no filter_field constraint."""
+        for inp in contract.inputs:
+            if hasattr(inp, "sample_value") and isinstance(inp.sample_value, list):
+                for item in inp.sample_value:
+                    if isinstance(item, dict):
+                        for key, val in item.items():
+                            if isinstance(val, bool):
+                                return f"item['{key}'] == true"
+                        break
+        # Last resort: use a generic truthy check — better than hardcoded .active
+        return "item ~= nil"
 
     def _build_field_projection_lua(self, contract: Contract) -> str:
         input_item = contract.inputs[0]
@@ -779,9 +855,248 @@ class Coder:
     def _build_aggregation_lua(self, contract: Contract) -> str:
         path = contract.inputs[0].path
         output_name = contract.outputs[0].name.casefold()
-        if "count" in output_name or "колич" in contract.goal.casefold():
+        goal_lc = contract.goal.casefold()
+        agg_field = self._constraint_value(contract, "aggregation_field:")
+
+        # Count pattern
+        if "count" in output_name or "колич" in goal_lc or "подсчёт" in goal_lc or "подсчит" in goal_lc:
             return f"return {path} and #{path} or 0"
-        return f"return {path}"
+
+        # Sum pattern: sum a specific field or product of fields
+        if "сумм" in goal_lc or "sum" in goal_lc or "total" in goal_lc or "стоимост" in goal_lc:
+            # Check if it's a product sum (price*quantity)
+            product_fields = self._detect_product_fields(contract)
+            if product_fields:
+                f1, f2 = product_fields
+                return "\n".join([
+                    f"local source = {path}",
+                    "if type(source) ~= 'table' then return 0 end",
+                    "local total = 0",
+                    "for i = 1, #source do",
+                    "  local item = source[i]",
+                    f"  if item and type(item['{f1}']) == 'number' and type(item['{f2}']) == 'number' then",
+                    f"    total = total + item['{f1}'] * item['{f2}']",
+                    "  end",
+                    "end",
+                    "return total",
+                ])
+            if agg_field:
+                return "\n".join([
+                    f"local source = {path}",
+                    "if type(source) ~= 'table' then return 0 end",
+                    "local total = 0",
+                    "for i = 1, #source do",
+                    "  local item = source[i]",
+                    f"  if item and type(item['{agg_field}']) == 'number' then",
+                    f"    total = total + item['{agg_field}']",
+                    "  end",
+                    "end",
+                    "return total",
+                ])
+
+        # Max/min pattern
+        if "максим" in goal_lc or "max" in goal_lc or "наибольш" in goal_lc:
+            field = agg_field or "value"
+            # Try to determine the comparison field from sample data
+            for inp in contract.inputs:
+                sv = getattr(inp, "sample_value", None)
+                if isinstance(sv, list) and sv and isinstance(sv[0], dict):
+                    numeric_keys = [k for k, v in sv[0].items() if isinstance(v, (int, float))]
+                    if numeric_keys:
+                        field = numeric_keys[0]
+                    break
+            return "\n".join([
+                f"local source = {path}",
+                "if type(source) ~= 'table' or #source == 0 then return nil end",
+                "local best = source[1]",
+                "for i = 2, #source do",
+                "  local item = source[i]",
+                f"  if item and type(item['{field}']) == 'number' and item['{field}'] > (best['{field}'] or 0) then",
+                "    best = item",
+                "  end",
+                "end",
+                "return best",
+            ])
+
+        if "миним" in goal_lc or "min" in goal_lc or "наименьш" in goal_lc:
+            field = agg_field or "value"
+            for inp in contract.inputs:
+                sv = getattr(inp, "sample_value", None)
+                if isinstance(sv, list) and sv and isinstance(sv[0], dict):
+                    numeric_keys = [k for k, v in sv[0].items() if isinstance(v, (int, float))]
+                    if numeric_keys:
+                        field = numeric_keys[0]
+                    break
+            return "\n".join([
+                f"local source = {path}",
+                "if type(source) ~= 'table' or #source == 0 then return nil end",
+                "local best = source[1]",
+                "for i = 2, #source do",
+                "  local item = source[i]",
+                f"  if item and type(item['{field}']) == 'number' and item['{field}'] < (best['{field}'] or math.huge) then",
+                "    best = item",
+                "  end",
+                "end",
+                "return best",
+            ])
+
+        # Default: sum with agg_field
+        if agg_field:
+            return "\n".join([
+                f"local source = {path}",
+                "if type(source) ~= 'table' then return 0 end",
+                "local total = 0",
+                "for i = 1, #source do",
+                "  local item = source[i]",
+                f"  if item and type(item['{agg_field}']) == 'number' then",
+                f"    total = total + item['{agg_field}']",
+                "  end",
+                "end",
+                "return total",
+            ])
+        return f"return {path} and #{path} or 0"
+
+    def _detect_product_fields(self, contract: Contract) -> tuple[str, str] | None:
+        """Detect if the aggregation involves multiplying two fields (e.g. price*quantity)."""
+        goal_lc = contract.goal.casefold()
+        behavior_lc = " ".join(contract.expected_behavior).casefold()
+        text = goal_lc + " " + behavior_lc
+        # Look for multiplication patterns in text
+        candidates = []
+        for inp in contract.inputs:
+            if hasattr(inp, "sample_value") and isinstance(inp.sample_value, list):
+                for item in inp.sample_value:
+                    if isinstance(item, dict):
+                        for key, val in item.items():
+                            if isinstance(val, (int, float)) and key.casefold() in text:
+                                candidates.append(key)
+                        break
+        if len(candidates) >= 2:
+            return (candidates[0], candidates[1])
+        # Fallback: check for "price" and "quantity" style fields in sample data
+        for inp in contract.inputs:
+            if hasattr(inp, "sample_value") and isinstance(inp.sample_value, list):
+                for item in inp.sample_value:
+                    if isinstance(item, dict):
+                        numeric_keys = [k for k, v in item.items() if isinstance(v, (int, float)) and k.casefold() not in {"id"}]
+                        if len(numeric_keys) >= 2:
+                            return (numeric_keys[0], numeric_keys[1])
+                        break
+        return None
+
+    def _build_grouping_lua(self, contract: Contract) -> str:
+        source = contract.inputs[0].path
+        group_field = self._constraint_value(contract, "group_field:")
+        if not group_field:
+            group_field = "category"
+        return "\n".join([
+            f"local source = {source}",
+            "if type(source) ~= 'table' then return nil end",
+            "local groups = {}",
+            "for i = 1, #source do",
+            "  local item = source[i]",
+            f"  local key = item and item['{group_field}']",
+            "  if key ~= nil then",
+            "    if groups[key] == nil then",
+            "      groups[key] = _utils.array.new()",
+            "    end",
+            "    groups[key][#groups[key] + 1] = item",
+            "    _utils.array.markAsArray(groups[key])",
+            "  end",
+            "end",
+            "return groups",
+        ])
+
+    def _build_merge_dedup_lua(self, contract: Contract) -> str:
+        dedup_field = self._constraint_value(contract, "dedup_field:")
+        if not dedup_field:
+            dedup_field = "id"
+        priority = self._constraint_value(contract, "merge_priority:")
+        # Determine which input is priority (added first) and which is secondary
+        inputs = contract.inputs
+        if len(inputs) >= 2:
+            if priority and priority.casefold() in inputs[0].name.casefold():
+                first_path, second_path = inputs[0].path, inputs[1].path
+            elif priority and priority.casefold() in inputs[1].name.casefold():
+                first_path, second_path = inputs[1].path, inputs[0].path
+            else:
+                first_path, second_path = inputs[0].path, inputs[1].path
+        else:
+            first_path = inputs[0].path if inputs else "wf.vars.data"
+            second_path = first_path
+        return "\n".join([
+            f"local priority = {first_path}",
+            f"local secondary = {second_path}",
+            "local result = _utils.array.new()",
+            "local seen = {}",
+            "if type(priority) == 'table' then",
+            "  for i = 1, #priority do",
+            "    local item = priority[i]",
+            f"    local key = item and item['{dedup_field}']",
+            "    if key ~= nil and not seen[key] then",
+            "      seen[key] = true",
+            "      result[#result + 1] = item",
+            "    end",
+            "  end",
+            "end",
+            "if type(secondary) == 'table' then",
+            "  for i = 1, #secondary do",
+            "    local item = secondary[i]",
+            f"    local key = item and item['{dedup_field}']",
+            "    if key ~= nil and not seen[key] then",
+            "      seen[key] = true",
+            "      result[#result + 1] = item",
+            "    end",
+            "  end",
+            "end",
+            "_utils.array.markAsArray(result)",
+            "return result",
+        ])
+
+    def _build_string_split_lua(self, contract: Contract) -> str:
+        source = contract.inputs[0].path if contract.inputs else "wf.vars.text"
+        # Try to infer output field names from contract
+        output_fields = []
+        for out in contract.outputs:
+            if out.value_type == "object":
+                # Look for field names in expected_behavior or goal
+                goal_lc = (contract.goal + " " + " ".join(contract.expected_behavior)).casefold()
+                import re as _re
+                fields = _re.findall(r"(?:поля(?:ми)?|fields?)\s+([a-z_]+)\s+и\s+([a-z_]+)", goal_lc)
+                if fields:
+                    output_fields = list(fields[0])
+        if not output_fields:
+            output_fields = ["first_name", "last_name"]
+        f1, f2 = output_fields[0], output_fields[1] if len(output_fields) > 1 else "rest"
+        return "\n".join([
+            f"local source = {source}",
+            "if source == nil or source == '' then return nil end",
+            "local pos = string.find(source, ' ')",
+            "if pos then",
+            f"  return {{['{f1}'] = string.sub(source, 1, pos - 1), ['{f2}'] = string.sub(source, pos + 1)}}",
+            "else",
+            f"  return {{['{f1}'] = source, ['{f2}'] = ''}}",
+            "end",
+        ])
+
+    def _build_boolean_comparison_lua(self, contract: Contract) -> str:
+        if len(contract.inputs) >= 2:
+            path1 = contract.inputs[0].path
+            path2 = contract.inputs[1].path
+        else:
+            path1 = contract.inputs[0].path if contract.inputs else "wf.vars.a"
+            path2 = "wf.vars.b"
+        # Determine comparison operator from goal
+        goal_lc = contract.goal.casefold()
+        if "больше" in goal_lc or "greater" in goal_lc or ">" in goal_lc:
+            op = ">"
+        elif "меньше" in goal_lc or "less" in goal_lc or "<" in goal_lc:
+            op = "<"
+        elif "равно" in goal_lc or "equal" in goal_lc or "==" in goal_lc:
+            op = "=="
+        else:
+            op = ">"
+        return f"return {path1} {op} {path2}"
 
     def _guarded_access_body(
         self,
@@ -831,11 +1146,54 @@ class Coder:
             return self._build_aggregation_lua(contract), self._lua_shape(contract)
         return self._build_extraction_lua(contract), self._lua_shape(contract)
 
+    def _code_has_hallucinated_fields(self, code: str, contract: Contract) -> bool:
+        """Detect if LLM-generated code uses fields that don't exist in the contract's sample data."""
+        # Collect all known field names from sample data
+        known_fields: set[str] = set()
+        for inp in contract.inputs:
+            sv = getattr(inp, "sample_value", None)
+            if isinstance(sv, list):
+                for item in sv:
+                    if isinstance(item, dict):
+                        known_fields.update(item.keys())
+                        break
+            elif isinstance(sv, dict):
+                known_fields.update(sv.keys())
+
+        if not known_fields:
+            return False  # No sample data to validate against
+
+        # Find all item['field'] or item.field patterns in the code
+        field_refs = set(re.findall(r"item\[(?:'|\")([\w]+)(?:'|\")\]", code))
+        field_refs.update(re.findall(r"item\.([\w]+)", code))
+
+        if not field_refs:
+            return False
+
+        # Check for known-bad hallucinated fields
+        KNOWN_HALLUCINATIONS = {"active", "status", "enabled", "visible", "deleted", "archived"}
+        for ref in field_refs:
+            if ref in KNOWN_HALLUCINATIONS and ref not in known_fields:
+                return True
+
+        # If majority of referenced fields don't exist in data, it's likely wrong
+        unknown = field_refs - known_fields
+        if unknown and len(unknown) >= len(field_refs):
+            return True
+
+        return False
+
     def _task_type(self, contract: Contract) -> str:
         for constraint in contract.constraints:
             if constraint.startswith("task_type:"):
                 return constraint.split(":", 1)[1]
         return "general_lowcode_task"
+
+    def _constraint_value(self, contract: Contract, prefix: str) -> str | None:
+        for constraint in contract.constraints:
+            if constraint.startswith(prefix):
+                return constraint[len(prefix):]
+        return None
 
     def _lua_shape(self, contract: Contract) -> Literal["return_expression", "statement_block"]:
         for constraint in contract.constraints:

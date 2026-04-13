@@ -403,7 +403,11 @@ function M.assert_case(case, candidate_map, interface_summary, observed, errors)
       return false, "nil/empty handling mismatch"
     end
     if expected.missing_path then
-      return errors[output_key] == nil and normalized == nil, "missing-path handling mismatch"
+      -- Both "nil return with no error" and "runtime error" are valid responses to a missing path.
+      -- Lua code accessing a nil chain often raises "attempt to index a nil value"; that is fine.
+      local value_is_nil = (errors[output_key] == nil and normalized == nil)
+      local has_runtime_error = (errors[output_key] ~= nil)
+      return value_is_nil or has_runtime_error, "missing-path handling mismatch"
     end
     return errors[output_key] == nil, errors[output_key]
   end

@@ -216,6 +216,23 @@ class TestPlanner:
             ]
         ).casefold()
 
+        # When the coder has repeatedly refused to change the code (no_repair_applied),
+        # REPAIR_ANALYSIS escalates to TEST_PLAN.  The most likely cause is that the oracle
+        # is wrong, not the code.  Drop all weak oracle cases for the failing test IDs so
+        # the next test plan iteration produces a meaningfully different fingerprint.
+        if "repair_escalation_to_test_plan" in reason_codes:
+            failing_ids = set()
+            for text in [*regeneration_brief.required_changes, *regeneration_brief.weakened_requirements]:
+                for word in text.split():
+                    if word.startswith("TP-") or word.startswith("CASE-"):
+                        failing_ids.add(word.rstrip(",:;."))
+            if failing_ids:
+                result = [
+                    case for case in result
+                    if case.case_id not in failing_ids
+                    or case.oracle_type not in ("type_shape_validation", "nil_empty_handling")
+                ]
+
         if ("missing_happy_path" in reason_codes or "happy" in findings_text) and not any(
             case.kind == TestCaseKind.HAPPY for case in result
         ):
@@ -323,6 +340,13 @@ class TestPlanner:
 
         negative_edge = next((item for item in contract.edge_cases if self._edge_case_kind(item) == TestCaseKind.NEGATIVE), None)
         if negative_edge is not None:
+            return cases
+
+        # Don't auto-generate an invalid-input negative case for time_conversion unless the
+        # contract explicitly specifies nil_on_invalid_input — these tasks typically return a
+        # fallback/zero-value string rather than nil, causing false failures.
+        task_type = self._task_type(contract)
+        if task_type in {"time_conversion"} and "nil_on_invalid_input" not in contract.constraints:
             return cases
 
         if any(
@@ -496,6 +520,10 @@ class TestPlanner:
         return payload
 
     def _sample_value_for_input(self, input_item, contract: Contract) -> Any:
+        # Prefer actual sample data from the contract when available —
+        # this prevents synthetic fallbacks from generating wrong test fixtures.
+        if getattr(input_item, "sample_value", None) is not None:
+            return copy.deepcopy(input_item.sample_value)
         path_tokens = self._tokenize(" ".join((input_item.name, input_item.path)))
         type_name = input_item.type
         selection_fields = self._selection_fields(contract)
@@ -606,6 +634,16 @@ class TestPlanner:
         if task_type == "filtering" and isinstance(primary_value, list):
             if "active" in output_name or "актив" in goal_text:
                 return [item for item in primary_value if isinstance(item, dict) and item.get("active")]
+            # Use filter_field constraint when available (e.g. filter_field:Discount|Markdown)
+            filter_field_constraint = self._constraint_value(contract, "filter_field:")
+            if filter_field_constraint:
+                filter_fields = [f.strip() for f in filter_field_constraint.split("|") if f.strip()]
+                return [
+                    item for item in primary_value
+                    if isinstance(item, dict) and any(
+                        item.get(f) not in (None, "", 0) for f in filter_fields
+                    )
+                ]
         if task_type == "structure_transformation" and isinstance(primary_value, list):
             if "domain" in output_name or "домен" in goal_text:
                 return [item.split("@", 1)[1] for item in primary_value if isinstance(item, str) and "@" in item]

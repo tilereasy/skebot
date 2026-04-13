@@ -160,7 +160,12 @@ def build_contract_builder_prompt(
 - если detected_task_type_hint=code_extension, existing_code — это backend source metadata, а не runtime path внутри Lua;
 - если задача требует дополнить existing_code, outputs должны сохранять существующие bindings и включать новые bindings, которые нужно добавить;
 - если regeneration_brief присутствует, это повторная итерация: исправь required_changes, не повторяй do_not_repeat и не возвращай прежний нормализованный контракт без реальных изменений в проблемных местах;
-- если previous_contract присутствует, используй его как предыдущую версию, которую нужно улучшить, а не копировать.
+- если previous_contract присутствует, используй его как предыдущую версию, которую нужно улучшить, а не копировать;
+- для задач filtering: добавь в constraints constraint вида filter_field:<поле1>|<поле2> перечисляя все поля-критерии фильтрации из user_prompt; не используй generic "perform_filtering" без уточнения filter_field;
+- для задач aggregation: добавь constraint aggregation_field:<поле> с именем поля, которое суммируется или считается;
+- для задач с булевым сравнением: зафиксируй оба операнда как отдельные inputs с точными paths и используй оба в constraints;
+- для задач structure_transformation с нормализацией массива: добавь normalize_field:<имя> и normalization_rule:ensure_array_at_path:<имя>;
+- не используй generic constraint "perform_filtering" без уточнения filter_field.
 
 Task envelope:
 - task_id: {task.task_id}
@@ -225,7 +230,11 @@ def build_contract_reviewer_prompt(
 - не одобряй контракт, если в нем потеряны требования, есть придумки или он недостаточно точен;
 - если дальше нельзя двигаться без ответа пользователя, выбери clarify_user;
 - для lowcode_binding отдельно проверь output format, json key, lua shape и helper constraints;
-- опирайся на exact runtime paths и не считай выдуманные path допустимыми.
+- опирайся на exact runtime paths и не считай выдуманные path допустимыми;
+- ВАЖНО: если ты добавляешь что-то в missing_requirements, процитируй конкретную часть user_prompt из которой это следует; если процитировать нельзя — это не missing_requirement, а галлюцинация, не добавляй её;
+- НИКОГДА не добавляй требование которого нет ни в user_prompt ни в context — даже если оно кажется логичным;
+- если regeneration_brief.do_not_repeat содержит то же требование которое ты собираешься добавить — это был ошибочный rejection; одобри контракт если других проблем нет;
+- не отклоняй контракт из-за "улучшений качества" или "желательных" требований которые пользователь не просил.
 
 Task envelope:
 {task_json}
@@ -267,8 +276,9 @@ def build_test_planner_prompt(
 - для каждого case укажи machine-readable oracle_type;
 - input_setup должен быть исполнимым JSON-объектом;
 - expected_observable должен быть проверяемым машинно;
-- учитывай format output, compatibility с existing code и idempotency, если это следует из контракта.
-- если regeneration_brief присутствует, это повторная итерация: исправь required_changes, не повторяй do_not_repeat и не возвращай прежний нормализованный TestPlan без реальных изменений в проблемных местах.
+- учитывай format output, compatibility с existing code и idempotency, если это следует из контракта;
+- если regeneration_brief присутствует, это повторная итерация: исправь required_changes, не повторяй do_not_repeat и не возвращай прежний нормализованный TestPlan без реальных изменений в проблемных местах;
+- если regeneration_brief.reason_codes содержит repair_escalation_to_test_plan: это означает что coder посчитал код корректным, а тест-оракул — ошибочным; для test cases из do_not_repeat НЕ используй oracle_type type_shape_validation или nil_empty_handling — используй exact_match с реальным ожидаемым значением или удали кейс если oracle некорректен.
 
 Contract:
 {contract_json}
@@ -311,6 +321,170 @@ TestPlan:
 """.strip()
 
 
+def _extract_sample_data_section(contract: Contract) -> str:
+    """Build a human-readable sample data section from contract inputs."""
+    lines = []
+    for inp in contract.inputs:
+        sv = getattr(inp, "sample_value", None)
+        if sv is not None:
+            lines.append(f"  {inp.path} = {json.dumps(sv, ensure_ascii=False)}")
+        else:
+            lines.append(f"  {inp.path} ({inp.type})")
+    return "\n".join(lines) if lines else "  <no sample data>"
+
+
+def _extract_task_type_hint(contract: Contract) -> str:
+    for c in contract.constraints:
+        if c.startswith("task_type:"):
+            return c.split(":", 1)[1]
+    return "general"
+
+
+def _build_lua_template_hint(contract: Contract) -> str:
+    """Build a concrete Lua code example/template for the task type."""
+    task_type = _extract_task_type_hint(contract)
+    constraints = {c.split(":")[0]: c.split(":", 1)[1] if ":" in c else "" for c in contract.constraints}
+    inp0 = contract.inputs[0].path if contract.inputs else "wf.vars.data"
+
+    if task_type == "filtering":
+        ff = constraints.get("filter_field", "")
+        fields = [f.strip() for f in ff.split("|") if f.strip()] if ff else []
+        if len(fields) == 1:
+            cond = f"item['{fields[0]}']"
+        elif fields:
+            cond = " or ".join(f"item['{f}']" for f in fields)
+        else:
+            cond = "item['field'] == true"
+        return f"""-- Шаблон filtering:
+local source = {inp0}
+if type(source) ~= 'table' then return nil end
+local result = _utils.array.new()
+for i = 1, #source do
+  local item = source[i]
+  if item and ({cond}) then
+    result[#result + 1] = item
+  end
+end
+_utils.array.markAsArray(result)
+return result"""
+
+    if task_type == "aggregation":
+        af = constraints.get("aggregation_field", "")
+        if af:
+            return f"""-- Шаблон aggregation (sum):
+local source = {inp0}
+if type(source) ~= 'table' then return 0 end
+local total = 0
+for i = 1, #source do
+  local item = source[i]
+  if item and type(item['{af}']) == 'number' then
+    total = total + item['{af}']
+  end
+end
+return total"""
+        return f"""-- Шаблон aggregation (count):
+return {inp0} and #{inp0} or 0"""
+
+    if task_type == "grouping":
+        gf = constraints.get("group_field", "category")
+        return f"""-- Шаблон grouping:
+local source = {inp0}
+if type(source) ~= 'table' then return nil end
+local groups = {{}}
+for i = 1, #source do
+  local item = source[i]
+  local key = item and item['{gf}']
+  if key ~= nil then
+    if groups[key] == nil then
+      groups[key] = _utils.array.new()
+    end
+    groups[key][#groups[key] + 1] = item
+    _utils.array.markAsArray(groups[key])
+  end
+end
+return groups"""
+
+    if task_type == "merge_dedup":
+        df = constraints.get("dedup_field", "id")
+        inp1 = contract.inputs[1].path if len(contract.inputs) > 1 else "wf.vars.b"
+        return f"""-- Шаблон merge_dedup:
+local priority = {inp0}
+local secondary = {inp1}
+local result = _utils.array.new()
+local seen = {{}}
+-- сначала priority
+if type(priority) == 'table' then
+  for i = 1, #priority do
+    local item = priority[i]
+    local key = item and item['{df}']
+    if key ~= nil and not seen[key] then
+      seen[key] = true
+      result[#result + 1] = item
+    end
+  end
+end
+-- потом secondary
+if type(secondary) == 'table' then
+  for i = 1, #secondary do
+    local item = secondary[i]
+    local key = item and item['{df}']
+    if key ~= nil and not seen[key] then
+      seen[key] = true
+      result[#result + 1] = item
+    end
+  end
+end
+_utils.array.markAsArray(result)
+return result"""
+
+    if task_type == "boolean_comparison":
+        inp1 = contract.inputs[1].path if len(contract.inputs) > 1 else "wf.vars.b"
+        return f"""-- Шаблон boolean_comparison:
+return {inp0} > {inp1}"""
+
+    if task_type == "string_split":
+        return f"""-- Шаблон string_split:
+local source = {inp0}
+if source == nil or source == '' then return nil end
+local pos = string.find(source, ' ')
+if pos then
+  return {{['first_name'] = string.sub(source, 1, pos - 1), ['last_name'] = string.sub(source, pos + 1)}}
+else
+  return {{['first_name'] = source, ['last_name'] = ''}}
+end"""
+
+    if task_type == "time_conversion":
+        return f"""-- Шаблон time_conversion (DD.MM.YYYY -> YYYY-MM-DD):
+local source = {inp0}
+if source == nil or source == '' then return nil end
+local d, m, y = string.match(source, '(%d+)%.(%d+)%.(%d+)')
+if d and m and y then
+  return y .. '-' .. m .. '-' .. d
+end
+return nil"""
+
+    if task_type == "field_projection":
+        sf = constraints.get("selection_fields", "")
+        fields = [f.strip() for f in sf.split("|") if f.strip()] if sf else ["name", "email"]
+        proj_lines = "\n".join(f"    projected['{f}'] = item['{f}']" for f in fields)
+        return f"""-- Шаблон field_projection:
+local source = {inp0}
+if type(source) ~= 'table' then return nil end
+local result = _utils.array.new()
+for i = 1, #source do
+  local item = source[i]
+  if type(item) == 'table' then
+    local projected = {{}}
+{proj_lines}
+    result[#result + 1] = projected
+  end
+end
+_utils.array.markAsArray(result)
+return result"""
+
+    return ""
+
+
 def build_coder_from_contract_prompt(
     *,
     contract: Contract,
@@ -321,21 +495,36 @@ def build_coder_from_contract_prompt(
     contract_json = json.dumps(contract.model_dump(mode="json"), ensure_ascii=False, indent=2)
     retrieval_json = json.dumps(retrieval_hints, ensure_ascii=False, indent=2)
     allowed_json = json.dumps(allowed_change_areas, ensure_ascii=False, indent=2)
+    sample_data = _extract_sample_data_section(contract)
+    lua_template = _build_lua_template_hint(contract)
+    task_type = _extract_task_type_hint(contract)
+
+    template_section = ""
+    if lua_template:
+        template_section = f"""
+
+ВАЖНО: Используй этот Lua-шаблон как основу для генерации кода. Адаптируй его под конкретные поля и пути из контракта:
+```lua
+{lua_template}
+```"""
 
     return f"""
 Ты Coder. Твоя задача: по Contract сгенерировать CodeCandidate.
 Верни только JSON, который соответствует целевой схеме.
 
 Критические правила:
-- не используй user prompt, опирайся только на контракт и retrieval hints;
 - interface_summary.output_binding_keys должен совпадать с реальными top-level keys, которые отдает code;
 - если mode=lowcode_binding, code должен быть одной JSON-строкой с top-level keys;
 - значения в этой JSON-строке должны быть Lua-блоками внутри строк: `lua{{return ...}}lua` или `lua{{...}}lua`;
-- если задача про дополнение существующего кода, сохрани совместимость с original_code и меняй только allowed_change_areas;
 - Lua runtime может использовать только `wf.vars`, `wf.initVariables`, `_utils` и стандартные Lua библиотеки;
-- никогда не ссылайся на `context.*` внутри Lua-кода: `original_code` доступен только backend как source metadata;
-- если retrieval hints помогают, укажи их в retrieval_refs;
-- не добавляй prose, markdown и внешние комментарии.
+- НИКОГДА не используй поля которых нет в данных (НЕ используй .active, .status и прочие выдуманные поля);
+- используй ТОЛЬКО те поля которые видны в sample data ниже.
+
+Тип задачи: {task_type}
+
+Sample data (реальные данные из runtime):
+{sample_data}
+{template_section}
 
 Contract:
 {contract_json}
@@ -366,24 +555,35 @@ def build_coder_from_repair_brief_prompt(
     allowed_json = json.dumps(allowed_change_areas, ensure_ascii=False, indent=2)
     prior_failures_json = json.dumps(prior_execution_summaries or [], ensure_ascii=False, indent=2)
 
+    sample_data = _extract_sample_data_section(contract) if contract else "<absent>"
+    lua_template = _build_lua_template_hint(contract) if contract else ""
+    task_type = _extract_task_type_hint(contract) if contract else "general"
+
+    template_section = ""
+    if lua_template:
+        template_section = f"""
+
+ВАЖНО: Используй этот Lua-шаблон как основу. Адаптируй под конкретные поля:
+```lua
+{lua_template}
+```"""
+
     return f"""
 Ты Coder. Твоя задача: по RepairBrief сгенерировать исправленный CodeCandidate.
 Верни только JSON, который соответствует целевой схеме.
 
 Критические правила:
-- опирайся на RepairBrief, Contract, original_code и retrieval hints;
 - исправляй только fix_targets и не нарушай do_not_change;
-- меняй только allowed_change_areas;
-- сохрани top-level interface existing code, если brief не разрешает менять его;
+- НИКОГДА не используй поля которых нет в данных (НЕ используй .active, .status и прочие выдуманные поля);
+- используй ТОЛЬКО те поля которые видны в sample data ниже;
 - если mode=lowcode_binding, code должен быть одной JSON-строкой с Lua-блоками внутри строк;
-- interface_summary.output_binding_keys должен совпадать с реальными top-level keys кода;
-- Lua runtime может использовать только `wf.vars`, `wf.initVariables`, `_utils` и стандартные Lua библиотеки;
-- никогда не ссылайся на `context.*` внутри Lua-кода: `original_code` доступен только backend как source template;
-- укажи использованные retrieval hints в retrieval_refs.
-- это повторная repair-итерация: strategy_level задаёт уровень эскалации;
-- исправь именно fix_targets и observed_failures из RepairBrief;
-- не возвращай по существу тот же нормализованный candidate без реального изменения проблемного поведения;
-- используй prior_execution_summaries как краткую историю предыдущих неудачных попыток.
+- Lua runtime может использовать только `wf.vars`, `wf.initVariables`, `_utils` и стандартные Lua библиотеки.
+
+Тип задачи: {task_type}
+
+Sample data (реальные данные из runtime):
+{sample_data}
+{template_section}
 
 RepairBrief:
 {brief_json}

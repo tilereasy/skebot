@@ -164,6 +164,84 @@ TASK_TYPE_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
     ),
 ]
 
+# ── Score-based task type classification ──────────────────────────────────────
+# Each rule: (task_type, keyword, score, negative_context_regex_or_None)
+# Higher score wins. Negative context prevents match when surrounding text is wrong.
+_CLASSIFICATION_RULES: list[tuple[str, str, int, re.Pattern[str] | None]] = [
+    # ── strong signals (score >= 10) ──
+    ("aggregation", "суммарн", 12, None),
+    ("aggregation", "сумму ", 12, None),
+    ("aggregation", "суммир", 12, None),
+    ("aggregation", "посчитай", 11, None),
+    ("aggregation", "подсчитай", 11, None),
+    ("aggregation", "подсчёт", 11, None),
+    ("aggregation", "количество", 10, None),
+    ("aggregation", "сколько", 10, None),
+    ("aggregation", "sum ", 10, None),
+    ("aggregation", "count ", 10, None),
+    ("aggregation", "avg ", 10, None),
+    ("aggregation", "average", 10, None),
+    ("aggregation", "среднее", 10, None),
+    ("aggregation", "максимальн", 10, None),
+    ("aggregation", "минимальн", 10, None),
+    ("aggregation", "найди макс", 11, None),
+    ("aggregation", "найди мин", 11, None),
+    ("aggregation", "max ", 10, None),
+    ("aggregation", "min ", 10, None),
+    ("filtering", "отфильтр", 12, None),
+    ("filtering", "фильтр", 11, None),
+    ("filtering", "filter", 11, None),
+    ("grouping", "сгруппируй", 15, None),
+    ("grouping", "группир", 14, None),
+    ("grouping", "group by", 14, None),
+    ("grouping", "group ", 12, None),
+    ("merge_dedup", "объедини", 13, None),
+    ("merge_dedup", "merge", 13, None),
+    ("merge_dedup", "дедупл", 14, None),
+    ("merge_dedup", "удалив дубл", 14, None),
+    ("merge_dedup", "удалить дубл", 14, None),
+    ("merge_dedup", "dedup", 14, None),
+    ("string_split", "раздели строку", 15, None),
+    ("string_split", "раздели ", 12, re.compile(r"раздели\s+(?:массив|список|таблиц)", re.IGNORECASE)),
+    ("string_split", "split", 11, None),
+    ("string_split", "разбей ", 11, None),
+    ("string_split", "разбить", 11, None),
+    ("boolean_comparison", "больше ли", 14, None),
+    ("boolean_comparison", "меньше ли", 14, None),
+    ("boolean_comparison", "равно ли", 14, None),
+    ("boolean_comparison", "проверь,", 10, None),
+    ("boolean_comparison", "сравни", 12, None),
+    ("boolean_comparison", "compare", 12, None),
+    ("boolean_comparison", "верни true если", 13, None),
+    ("boolean_comparison", "верни false если", 13, None),
+    ("boolean_comparison", "return true", 11, None),
+    # ── time conversion ──
+    ("time_conversion", "преобразуй строку даты", 15, None),
+    ("time_conversion", "конвертируй дату", 14, None),
+    ("time_conversion", "конвертируй время", 14, None),
+    ("time_conversion", "сконвертируй", 14, None),
+    ("time_conversion", "из формата", 13, None),
+    ("time_conversion", "в формат", 12, None),
+    ("time_conversion", "timestamp", 10, None),
+    ("time_conversion", "unix", 10, None),
+    ("time_conversion", "iso 8601", 10, None),
+    # ── field projection (strong: "извлеки только поля") ──
+    ("field_projection", "извлеки только поля", 15, None),
+    ("field_projection", "извлеки поля", 14, None),
+    ("field_projection", "только поля", 13, None),
+    ("field_projection", "сохрани только поля", 14, None),
+    ("field_projection", "оставь только поля", 14, None),
+    # ── weak signals (score 1-5) — only win if nothing stronger matched ──
+    ("filtering", "оставив только", 6, None),
+    ("filtering", "только те", 7, None),
+    ("extraction_value", "получи последн", 8, None),
+    ("extraction_value", "получи перв", 8, None),
+    ("extraction_value", "извлеки", 5, None),
+    ("extraction_value", "получи", 4, None),
+    ("extraction_value", "верни", 2, None),
+    ("extraction_value", "возьми", 4, None),
+]
+
 
 @dataclass(slots=True)
 class RuntimePathDescriptor:
@@ -477,6 +555,8 @@ class ContractBuilder:
         if normalized:
             known = {task_type for task_type, _keywords in TASK_TYPE_KEYWORDS}
             known.add("general_lowcode_task")
+            # Add score-based types that don't appear in TASK_TYPE_KEYWORDS
+            known.update({"grouping", "merge_dedup", "string_split", "boolean_comparison"})
             if normalized in known:
                 return normalized
         if existing_code and task_type_hint == "code_extension":
@@ -496,6 +576,8 @@ class ContractBuilder:
         results: list[ContractInput] = []
         seen_paths: set[str] = set()
 
+        runtime_payload = task.context.runtime_payload or {}
+
         for item in draft.inputs:
             descriptor = None
             if item.path and item.path in inventory_by_path and not self._is_vague(item.path):
@@ -513,6 +595,7 @@ class ContractBuilder:
                     source=descriptor.source,
                     type=self._normalize_type_name(item.type) or descriptor.type_name,
                     required=item.required,
+                    sample_value=self._extract_sample_value(descriptor.path, runtime_payload),
                 )
             )
             seen_paths.add(descriptor.path)
@@ -527,6 +610,7 @@ class ContractBuilder:
                     source=descriptor.source,
                     type=descriptor.type_name,
                     required=True,
+                    sample_value=self._extract_sample_value(descriptor.path, runtime_payload),
                 )
             )
             seen_paths.add(descriptor.path)
@@ -631,6 +715,36 @@ class ContractBuilder:
                 constraints.append(f"time_secondary_source_format:{time_formats['secondary_source_format']}")
             if time_formats["composition"]:
                 constraints.append(f"time_composition:{time_formats['composition']}")
+        if task_type == "filtering":
+            filter_fields = self._infer_filter_fields(task_text, task, inputs)
+            if filter_fields:
+                constraints.append("filter_field:" + "|".join(filter_fields))
+        if task_type == "aggregation":
+            # Try to infer the field being aggregated from task text + sample data
+            for input_item in inputs:
+                if input_item.sample_value is not None and isinstance(input_item.sample_value, list):
+                    for item in input_item.sample_value:
+                        if isinstance(item, dict):
+                            for key in item:
+                                if key.casefold() in task_text.casefold() and key.casefold() not in {"id", "name"}:
+                                    constraints.append(f"aggregation_field:{key}")
+                                    break
+                            break
+        if task_type == "grouping":
+            group_field = self._infer_group_field(task_text, inputs)
+            if group_field:
+                constraints.append(f"group_field:{group_field}")
+        if task_type == "merge_dedup":
+            dedup_field = self._infer_dedup_field(task_text, inputs)
+            if dedup_field:
+                constraints.append(f"dedup_field:{dedup_field}")
+            priority_source = self._infer_merge_priority(task_text, inputs)
+            if priority_source:
+                constraints.append(f"merge_priority:{priority_source}")
+        if task_type == "string_split":
+            constraints.append("split_operation:true")
+        if task_type == "boolean_comparison":
+            constraints.append("return_type:boolean")
         if task_type == "structure_transformation":
             normalize_field = self._infer_normalize_field(task_text, task, inputs)
             if normalize_field:
@@ -754,9 +868,17 @@ class ContractBuilder:
         if task_type == "code_extension" and not task.context.existing_code:
             missing_information.append("Отсутствует existing_code для задачи на дополнение кода.")
             clarification_questions.append("Пришли existing_code, который нужно дополнить или исправить.")
+        # Only ask for clarification if the target format is truly absent from the prompt
+        # Check both our detector AND raw pattern matching for explicit format descriptions
         if task_type == "time_conversion" and not self._detect_time_target_format(task_text):
-            missing_information.append("Не указан целевой формат времени.")
-            clarification_questions.append("В какой формат нужно конвертировать время: ISO 8601, unix timestamp или другой?")
+            # Double-check: is there any explicit format description like "DD.MM.YYYY -> YYYY-MM-DD"?
+            has_explicit_format = bool(re.search(
+                r"(?:в\s+формат|to\s+format|->|→|==>)\s*\S+",
+                task_text, re.IGNORECASE
+            ))
+            if not has_explicit_format:
+                missing_information.append("Не указан целевой формат времени.")
+                clarification_questions.append("В какой формат нужно конвертировать время: ISO 8601, unix timestamp или другой?")
 
     def _heuristic_draft(
         self,
@@ -842,6 +964,101 @@ class ContractBuilder:
             )
         return descriptors
 
+    def _extract_sample_value(self, path: str, runtime_payload: dict) -> Any:
+        """Extract actual value from runtime_payload by dot-separated path, truncating large lists."""
+        if not path or not runtime_payload:
+            return None
+        parts = path.split(".")
+        node: Any = runtime_payload
+        for part in parts:
+            if not isinstance(node, dict) or part not in node:
+                return None
+            node = node[part]
+        # Truncate large arrays so they don't bloat the contract
+        if isinstance(node, list) and len(node) > 3:
+            node = node[:3]
+        return node
+
+    def _infer_filter_fields(self, task_text: str, task: TaskEnvelope, inputs: list[ContractInput]) -> list[str]:
+        """Extract filter field names mentioned in the task text or inferable from sample data."""
+        fields: list[str] = []
+        # Try to extract field names mentioned after "Discount", "Markdown", etc. via sample_value
+        for input_item in inputs:
+            if input_item.sample_value is not None and isinstance(input_item.sample_value, list):
+                for item in input_item.sample_value:
+                    if isinstance(item, dict):
+                        for key in item:
+                            key_lower = key.casefold()
+                            if key_lower in task_text.casefold():
+                                if key not in fields:
+                                    fields.append(key)
+                        break
+        # Fallback: scan task_text for identifiers that look like field names
+        if not fields:
+            for match in IDENTIFIER_RE.findall(task_text):
+                if match[0].isupper() and len(match) > 2 and match not in fields:
+                    # Likely a field name like "Discount", "Markdown", "CALL"
+                    # Verify it appears in sample data keys if available
+                    for input_item in inputs:
+                        if input_item.sample_value is not None and isinstance(input_item.sample_value, list):
+                            for item in input_item.sample_value:
+                                if isinstance(item, dict) and match in item:
+                                    fields.append(match)
+                                    break
+        return fields
+
+    def _infer_group_field(self, task_text: str, inputs: list[ContractInput]) -> str | None:
+        """Infer the field to group by from task text and sample data."""
+        prompt_lc = task_text.casefold()
+        # Look for "по полю <field>" pattern
+        m = re.search(r"по\s+полю\s+([A-Za-z_][A-Za-z0-9_]*)", task_text, re.IGNORECASE)
+        if m:
+            return m.group(1)
+        # Look for "group by <field>" pattern
+        m = re.search(r"group\s+by\s+([A-Za-z_][A-Za-z0-9_]*)", task_text, re.IGNORECASE)
+        if m:
+            return m.group(1)
+        # Fallback: find sample data keys mentioned in task
+        for input_item in inputs:
+            if input_item.sample_value is not None and isinstance(input_item.sample_value, list):
+                for item in input_item.sample_value:
+                    if isinstance(item, dict):
+                        for key in item:
+                            if key.casefold() in prompt_lc and key.casefold() not in {"id", "name", "amount"}:
+                                return key
+                        break
+        return None
+
+    def _infer_dedup_field(self, task_text: str, inputs: list[ContractInput]) -> str | None:
+        """Infer the deduplication key field."""
+        m = re.search(r"по\s+полю\s+([A-Za-z_][A-Za-z0-9_]*)", task_text, re.IGNORECASE)
+        if m:
+            return m.group(1)
+        m = re.search(r"дубликат\w*\s+по\s+([A-Za-z_][A-Za-z0-9_]*)", task_text, re.IGNORECASE)
+        if m:
+            return m.group(1)
+        return None
+
+    def _infer_merge_priority(self, task_text: str, inputs: list[ContractInput]) -> str | None:
+        """Infer which source takes priority when merging."""
+        prompt_lc = task_text.casefold()
+        for input_item in inputs:
+            name_lc = input_item.name.casefold()
+            if name_lc in prompt_lc:
+                # Check if this input is mentioned as the priority
+                idx = prompt_lc.find(name_lc)
+                after = prompt_lc[idx:]
+                if "оставь" in after or "приоритет" in after or "prefer" in after:
+                    return input_item.name
+        # Check for pattern "оставь элемент из <name>"
+        m = re.search(r"оставь\s+элемент\s+из\s+(\S+)", task_text, re.IGNORECASE)
+        if m:
+            ref = m.group(1).rstrip(".")
+            for input_item in inputs:
+                if ref.casefold() in input_item.path.casefold() or ref.casefold() in input_item.name.casefold():
+                    return input_item.name
+        return inputs[0].name if inputs else None
+
     def _collect_descriptors(
         self,
         value: Any,
@@ -887,20 +1104,34 @@ class ContractBuilder:
         inventory: list[RuntimePathDescriptor],
     ) -> str:
         prompt = task_text.casefold()
+
+        # Hard rule: code_extension requires existing_code
         if existing_code and any(keyword in prompt for keyword in TASK_TYPE_KEYWORDS[0][1]):
             return "code_extension"
+
+        # Hard rule: field_projection via structural analysis
         if self._looks_like_field_projection_request(task_text, inventory):
             return "field_projection"
-        if any(token in prompt for token in {"сконверт", "конверт", "формат"}) and any(
-            {"time", "timestamp", "date", "createdat", "updatedat", "unix", "utc"} & item.tokens
-            for item in inventory
-        ):
-            return "time_conversion"
-        for task_type, keywords in TASK_TYPE_KEYWORDS:
-            if any(keyword in prompt for keyword in keywords):
-                return task_type
+
+        # Score-based classification: collect scores for each task type
+        scores: dict[str, int] = {}
+        for task_type, keyword, score, negative_ctx in _CLASSIFICATION_RULES:
+            if keyword in prompt:
+                # If a negative context regex matches, this rule is suppressed
+                if negative_ctx is not None and negative_ctx.search(task_text):
+                    continue
+                scores[task_type] = max(scores.get(task_type, 0), score)
+
+        if scores:
+            best_type = max(scores, key=lambda k: scores[k])
+            best_score = scores[best_type]
+            if best_score >= 5:
+                return best_type
+
+        # Fallback to stateful_update if inventory hints at it
         if any(item.path.startswith("wf.state") for item in inventory):
             return "stateful_update"
+
         return "general_lowcode_task"
 
     def _task_type_from_constraints(self, constraints: list[str]) -> str | None:
@@ -931,12 +1162,16 @@ class ContractBuilder:
                 score += 6
             if task_type == "field_projection" and descriptor.type_name in {"object", "array<object>"}:
                 score += 7
-            if task_type in {"extraction_value", "time_conversion", "aggregation", "stateful_update"} and descriptor.type_name in {
+            if task_type in {"extraction_value", "time_conversion", "aggregation", "stateful_update", "string_split"} and descriptor.type_name in {
                 "string",
                 "number",
                 "boolean",
             }:
                 score += 3
+            if task_type == "boolean_comparison" and descriptor.type_name in {"number", "boolean", "string"}:
+                score += 5
+            if task_type in {"grouping", "merge_dedup"} and descriptor.type_name.startswith("array<"):
+                score += 5
             if descriptor.path.startswith("context.files"):
                 score -= 3
             if score > 0:
@@ -961,9 +1196,11 @@ class ContractBuilder:
                 continue
             selected.append(descriptor)
             seen_paths.add(descriptor.path)
-            if task_type in {"extraction_value", "code_extension", "stateful_update", "field_projection"}:
+            if task_type in {"extraction_value", "code_extension", "stateful_update", "field_projection", "string_split"}:
                 break
-            if len(selected) >= 2:
+            if task_type in {"boolean_comparison", "merge_dedup"} and len(selected) >= 2:
+                break
+            if len(selected) >= 3:
                 break
         return selected
 
@@ -1018,7 +1255,19 @@ class ContractBuilder:
                 return "unixTimestamp"
             return "convertedTime"
         if task_type == "aggregation":
-            return f"{base_name}Count" if "count" in prompt_lc or "колич" in prompt_lc else f"aggregated{base_pascal}"
+            if "count" in prompt_lc or "колич" in prompt_lc or "подсчёт" in prompt_lc:
+                return f"{base_name}Count"
+            if "сумм" in prompt_lc or "sum" in prompt_lc or "total" in prompt_lc or "стоимост" in prompt_lc:
+                return "totalPrice" if "price" in prompt_lc or "стоимост" in prompt_lc or "цен" in prompt_lc else f"total{base_pascal}"
+            return f"aggregated{base_pascal}"
+        if task_type == "grouping":
+            return f"grouped{base_pascal}"
+        if task_type == "merge_dedup":
+            return f"merged{base_pascal}"
+        if task_type == "string_split":
+            return "splitResult"
+        if task_type == "boolean_comparison":
+            return "comparisonResult"
         if task_type == "stateful_update":
             return f"updated{base_pascal}"
         if task_type == "code_extension":
@@ -1044,8 +1293,19 @@ class ContractBuilder:
     ) -> str:
         prompt_lc = prompt.casefold()
         input_type = inputs[0].type if inputs else "string"
-        if task_type == "aggregation" and ("count" in prompt_lc or "колич" in prompt_lc):
-            return "number"
+        if task_type == "aggregation":
+            if "count" in prompt_lc or "колич" in prompt_lc or "подсчёт" in prompt_lc:
+                return "number"
+            if "сумм" in prompt_lc or "sum" in prompt_lc or "total" in prompt_lc or "стоимост" in prompt_lc:
+                return "number"
+        if task_type == "boolean_comparison":
+            return "boolean"
+        if task_type == "string_split":
+            return "object"
+        if task_type == "merge_dedup":
+            return inputs[0].type if inputs else "array<object>"
+        if task_type == "grouping":
+            return "object"
         if task_type == "time_conversion":
             target = self._detect_time_target_format(prompt)
             return "number" if target == "unix" else "string"
@@ -1462,6 +1722,21 @@ class ContractBuilder:
             return "iso"
         if "unix" in prompt_lc or "timestamp" in prompt_lc or "таймстамп" in prompt_lc:
             return "unix"
+        # Detect explicit date format patterns in the prompt
+        # "в формат YYYY-MM-DD" or "формат YYYY-MM-DD"
+        if re.search(r"yyyy[.\-/]mm[.\-/]dd", prompt_lc):
+            return "date_yyyy_mm_dd"
+        if re.search(r"dd[.\-/]mm[.\-/]yyyy", prompt_lc):
+            return "date_dd_mm_yyyy"
+        if re.search(r"mm[.\-/]dd[.\-/]yyyy", prompt_lc):
+            return "date_mm_dd_yyyy"
+        # Detect "в формат" + some description
+        m = re.search(r"в\s+формат[еу]?\s+(\S+)", prompt_lc)
+        if m:
+            fmt = m.group(1)
+            if any(c in fmt for c in {"y", "m", "d", "h"}):
+                return f"custom:{fmt}"
+            return f"custom:{fmt}"
         return None
 
     def _looks_like_field_projection_request(
