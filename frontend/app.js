@@ -9,6 +9,26 @@ const THEMES={
 };
 let cfg={theme:'dark',accent:'#3b8dff',radius:14};
 
+let snippetsCache = null;
+
+async function loadSnippets() {
+  try {
+    const cats = await (await fetch(API_BASE + '/lua/library/categories')).json();
+    const all = {};
+    for (const cat of cats.categories) {
+      const items = await (await fetch(API_BASE + '/lua/library/category/' + cat)).json();
+      for (const s of items) {
+        all[cat + '/' + s.name] = s.code;  // ключ "arrays/filter"
+        all[s.name] = s.code;              // короткий ключ "filter"
+      }
+    }
+    snippetsCache = all;
+  } catch(e) {
+    console.warn('snippets not loaded:', e);
+    snippetsCache = {};
+  }
+}
+
 function loadSettings(){
   try{Object.assign(cfg,JSON.parse(localStorage.getItem('lua_cfg')||'{}'));}catch(e){}
   applyTheme(cfg.theme,false);applyAccent(cfg.accent,false);applyRadius(cfg.radius,false);
@@ -429,6 +449,7 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'&&window.abortCtrl)wi
 
 /* ══ INIT ══ */
 loadSettings();
+loadSnippets();
 document.getElementById('editorTabs').style.display='flex';
 document.getElementById('editorTabs').style.flexDirection='column';
 document.getElementById('editorTabs').style.height='100%';
@@ -454,3 +475,4 @@ window.lofiToggle=lofiToggle;
 window.lofiPrev=lofiPrev;
 window.lofiNext=lofiNext;
 window.setVol=setVol;
+window.loadSnippets = loadSnippets;
