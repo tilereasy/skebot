@@ -160,7 +160,10 @@ def build_contract_builder_prompt(
 - если detected_task_type_hint=code_extension, existing_code — это backend source metadata, а не runtime path внутри Lua;
 - если задача требует дополнить existing_code, outputs должны сохранять существующие bindings и включать новые bindings, которые нужно добавить;
 - если regeneration_brief присутствует, это повторная итерация: исправь required_changes, не повторяй do_not_repeat и не возвращай прежний нормализованный контракт без реальных изменений в проблемных местах;
-- если previous_contract присутствует, используй его как предыдущую версию, которую нужно улучшить, а не копировать.
+- если previous_contract присутствует, используй его как предыдущую версию, которую нужно улучшить, а не копировать;
+- для задач filtering: добавь в constraints constraint вида filter_field:<поле1>|<поле2> с перечислением всех полей-критериев фильтрации из user_prompt; не используй generic constraint perform_filtering без уточнения filter_field;
+- для задач aggregation: добавь constraint aggregation_field:<поле> с именем суммируемого поля из user_prompt;
+- для задач булевого сравнения (task_type:boolean_comparison): зафиксируй оба сравниваемых поля как отдельные inputs с точными paths из инвентаря.
 
 Task envelope:
 - task_id: {task.task_id}
@@ -227,6 +230,12 @@ def build_contract_reviewer_prompt(
 - для lowcode_binding отдельно проверь output format, json key, lua shape и helper constraints;
 - опирайся на exact runtime paths и не считай выдуманные path допустимыми.
 
+Критически важные правила против галлюцинаций:
+- каждый пункт в missing_requirements должен дословно следовать из user_prompt или context; если ты не можешь процитировать конкретный фрагмент user_prompt из которого следует это требование — это галлюцинация, не включай его;
+- никогда не добавляй требования которых нет в user_prompt и context, даже если они кажутся логичными или типичными для данного типа задачи;
+- если контракт покрывает всё что явно описано в user_prompt — выбери approve, даже если кажется что можно добавить больше деталей;
+- approve предпочтительнее regenerate всегда, когда нет конкретной цитаты из user_prompt подтверждающей missing_requirement.
+
 Task envelope:
 {task_json}
 
@@ -256,6 +265,22 @@ def build_test_planner_prompt(
         else "<absent>"
     )
 
+    escalation_instruction = ""
+    if (
+        regeneration_brief is not None
+        and any(
+            rc.casefold() == "repair_escalation_to_test_plan"
+            for rc in regeneration_brief.reason_codes
+        )
+    ):
+        escalation_instruction = """
+
+ВАЖНО — регенерация после эскалации из repair loop:
+Код сгенерирован корректно и не будет меняться. Проблема в oracle-ожиданиях тест-кейсов.
+- НЕ воспроизводи oracle_type type_shape_validation или nil_empty_handling для кейсов из do_not_repeat;
+- для failing кейсов из required_changes либо удали их, либо замени на exact_match с реальным ожидаемым значением;
+- если поведение кода при невалидном вводе не определено контрактом, не добавляй тест-кейс для этого сценария."""
+
     return f"""
 Ты Test Planner. Твоя задача: по контракту составить структурированный black-box TestPlan.
 Верни только JSON, который соответствует целевой схеме.
@@ -268,7 +293,7 @@ def build_test_planner_prompt(
 - input_setup должен быть исполнимым JSON-объектом;
 - expected_observable должен быть проверяемым машинно;
 - учитывай format output, compatibility с existing code и idempotency, если это следует из контракта.
-- если regeneration_brief присутствует, это повторная итерация: исправь required_changes, не повторяй do_not_repeat и не возвращай прежний нормализованный TestPlan без реальных изменений в проблемных местах.
+- если regeneration_brief присутствует, это повторная итерация: исправь required_changes, не повторяй do_not_repeat и не возвращай прежний нормализованный TestPlan без реальных изменений в проблемных местах.{escalation_instruction}
 
 Contract:
 {contract_json}
@@ -335,7 +360,10 @@ def build_coder_from_contract_prompt(
 - Lua runtime может использовать только `wf.vars`, `wf.initVariables`, `_utils` и стандартные Lua библиотеки;
 - никогда не ссылайся на `context.*` внутри Lua-кода: `original_code` доступен только backend как source metadata;
 - если retrieval hints помогают, укажи их в retrieval_refs;
-- не добавляй prose, markdown и внешние комментарии.
+- не добавляй prose, markdown и внешние комментарии;
+- для задач task_type:boolean_comparison: код ДОЛЖЕН вернуть булево выражение сравнения (например `return wf.vars.score > wf.vars.threshold`), а не значение одного из операндов;
+- для задач task_type:aggregation: если суммируется поле из вложенного массива (например items[].quantity внутри пакетов), используй двойной for-цикл — внешний по пакетам, внутренний по items каждого пакета;
+- для задач task_type:filtering: проверяй только конкретные поля из constraints filter_field, не используй произвольные поля вроде active.
 
 Contract:
 {contract_json}

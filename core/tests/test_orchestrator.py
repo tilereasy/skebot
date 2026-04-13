@@ -329,6 +329,50 @@ class FakeRuntimeMismatchExecutorClient:
         return result
 
 
+class AlwaysFailingExecutorClient:
+    """Executor that always returns a failed execution — used to test noop repair exhaustion."""
+
+    def __init__(self, store: SQLiteArtifactStore) -> None:
+        self._store = store
+
+    def execute(self, request_payload: ExecuteRequest) -> ExecutionResult:
+        result = ExecutionResult(
+            execution_id=uuid4(),
+            code_candidate_id=request_payload.code_candidate.code_candidate_id,
+            test_suite_id=request_payload.test_suite.test_suite_id,
+            status=ExecutionStatus.FAILED,
+            tests_total=2,
+            tests_passed=0,
+            tests_failed=2,
+            runtime_errors=[
+                RuntimeErrorEntry(
+                    case_id="TP-001",
+                    message="attempt to index a nil value",
+                    stderr_excerpt="attempt to index a nil value",
+                )
+            ],
+            failures=[],
+            stdout="FAIL TP-001\nFAIL TP-002\nSUMMARY passed=0 failed=2 total=2",
+            stderr="FAIL TP-001 Базовый happy path: attempt to index a nil value",
+            duration_ms=14,
+        )
+        if request_payload.job_id is not None:
+            self._store.save_execution_run(request_payload.job_id, result)
+            self._store.append_event(
+                request_payload.job_id,
+                stage=WorkflowStage.EXECUTION,
+                status=AgentEventStatus.FAILED,
+                summary="Fake always-failing executor completed call",
+                payload={"execution_id": str(result.execution_id), "status": result.status.value},
+            )
+            self._store.update_job(
+                request_payload.job_id,
+                status=AgentEventStatus.FAILED,
+                current_stage=WorkflowStage.EXECUTION,
+            )
+        return result
+
+
 class SimpleTestPlanner:
     def __init__(self, store: SQLiteArtifactStore) -> None:
         self._store = store
@@ -662,6 +706,9 @@ class PipelineOrchestratorTest(unittest.TestCase):
         self.assertEqual(analysis["source"], "repair_loop_guard")
 
     def test_noop_repair_candidate_exhausts_budget_without_early_clarification(self) -> None:
+        # AlwaysFailingExecutorClient is required here: with FakeExecutorClient the 2nd
+        # execution (triggered by the noop guard's "re-execute for fresh data" branch)
+        # would pass, completing the pipeline before the budget is exhausted.
         adapter = FailingLLMAdapter()
         orchestrator = PipelineOrchestrator(
             artifact_store=self.store,
@@ -674,7 +721,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
             test_plan_reviewer=ApprovingTestPlanReviewer(self.store),
             coder=NoopRepairCoder(self.store),
             tester=Tester(artifact_store=self.store),
-            executor_client=FakeExecutorClient(self.store),
+            executor_client=AlwaysFailingExecutorClient(self.store),
         )
         task = make_task()
 
@@ -684,7 +731,9 @@ class PipelineOrchestratorTest(unittest.TestCase):
         self.assertEqual(result.current_stage, WorkflowStage.REPAIR_ANALYSIS)
         self.assertEqual(result.status, AgentEventStatus.ABORTED)
         self.assertEqual(result.stop_reason, "code_repair_limit_exhausted")
-        self.assertEqual(len(history.execution_runs), 1)
+        # The noop guard re-executes once after the first noop (to get fresh data),
+        # so there are 2 execution runs before the budget is exhausted.
+        self.assertEqual(len(history.execution_runs), 2)
         self.assertEqual(history.events[-1].payload_json["source"], "runtime_diagnostics")
         self.assertIn("failure_fingerprint", history.events[-1].payload_json)
         self.assertFalse(history.clarifications)

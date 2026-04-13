@@ -159,6 +159,10 @@ TASK_TYPE_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
         ("count", "sum", "avg", "колич", "сумм", "подсчитай"),
     ),
     (
+        "boolean_comparison",
+        ("сравни", "compare", "больше", "меньше", "greater", "less than", "exceeds", "превышает", "threshold", "порог"),
+    ),
+    (
         "extraction_value",
         ("get", "take", "extract", "return", "возьми", "получи", "извлеки", "верни", "последн", "перв"),
     ),
@@ -496,6 +500,13 @@ class ContractBuilder:
         results: list[ContractInput] = []
         seen_paths: set[str] = set()
 
+        runtime_payload = task.context.runtime_payload or {}
+
+        # For boolean_comparison, bypass LLM's broad paths and use individual scalars
+        if task_type == "boolean_comparison":
+            bool_inputs = self._select_boolean_comparison_inputs(task_text, inventory, runtime_payload)
+            if bool_inputs:
+                return bool_inputs
         for item in draft.inputs:
             descriptor = None
             if item.path and item.path in inventory_by_path and not self._is_vague(item.path):
@@ -513,6 +524,7 @@ class ContractBuilder:
                     source=descriptor.source,
                     type=self._normalize_type_name(item.type) or descriptor.type_name,
                     required=item.required,
+                    sample_value=self._extract_sample_value(descriptor.path, runtime_payload),
                 )
             )
             seen_paths.add(descriptor.path)
@@ -527,6 +539,7 @@ class ContractBuilder:
                     source=descriptor.source,
                     type=descriptor.type_name,
                     required=True,
+                    sample_value=self._extract_sample_value(descriptor.path, runtime_payload),
                 )
             )
             seen_paths.add(descriptor.path)
@@ -566,6 +579,11 @@ class ContractBuilder:
                 for name in output_names
             ]
 
+        # For boolean_comparison, always derive output key from the comparand input names
+        if task_type == "boolean_comparison":
+            output_name = self._infer_output_key(task_text, inputs, task_type)
+            return [ContractOutput(name=output_name, format=output_format, value_type="boolean")]
+
         output_name = self._normalize_name(draft_output.name) or lowcode_spec.json_key or self._infer_output_key(
             task_text,
             inputs,
@@ -591,11 +609,14 @@ class ContractBuilder:
             return LowcodeBindingSpec()
 
         spec = draft.lowcode_binding or LowcodeBindingSpec()
-        json_key = self._normalize_name(spec.json_key) or self._infer_existing_code_output_key(task) or self._infer_output_key(
-            task_text,
-            inputs,
-            task_type,
-        )
+        if task_type == "boolean_comparison":
+            json_key = self._infer_output_key(task_text, inputs, task_type)
+        else:
+            json_key = self._normalize_name(spec.json_key) or self._infer_existing_code_output_key(task) or self._infer_output_key(
+                task_text,
+                inputs,
+                task_type,
+            )
         helper_requirements = self._infer_helper_requirements(spec.helper_requirements, inputs, task_type)
         lua_shape = spec.lua_shape or self._infer_lua_shape(task_type, helper_requirements, task.context.existing_code)
         return LowcodeBindingSpec(
@@ -645,6 +666,18 @@ class ContractBuilder:
             existing_keys = self._existing_code_output_keys(task)
             if existing_keys:
                 constraints.append("existing_binding_keys:" + "|".join(existing_keys))
+        if task_type == "filtering":
+            existing_filter_fields = [c for c in constraints if c.startswith("filter_field:")]
+            if not existing_filter_fields:
+                inferred_fields = self._infer_filter_fields(task_text, inputs)
+                if inferred_fields:
+                    constraints.append("filter_field:" + "|".join(inferred_fields))
+        if task_type == "aggregation":
+            existing_agg = [c for c in constraints if c.startswith("aggregation_field:")]
+            if not existing_agg:
+                agg_field = self._infer_aggregation_field(task_text, inputs)
+                if agg_field:
+                    constraints.append(f"aggregation_field:{agg_field}")
         if task.mode == TaskMode.LOWCODE_BINDING:
             constraints.extend(LOWCODE_BASE_CONSTRAINTS)
             constraints.append(f"json_output_key:{outputs[0].name}")
@@ -1019,6 +1052,12 @@ class ContractBuilder:
             return "convertedTime"
         if task_type == "aggregation":
             return f"{base_name}Count" if "count" in prompt_lc or "колич" in prompt_lc else f"aggregated{base_pascal}"
+        if task_type == "boolean_comparison":
+            # Derive a meaningful boolean key from the comparand names
+            names = [inp.name for inp in inputs[:2]]
+            if len(names) >= 2:
+                return f"is{self._to_pascal_case(names[0])}Above{self._to_pascal_case(names[1])}"
+            return "comparisonResult"
         if task_type == "stateful_update":
             return f"updated{base_pascal}"
         if task_type == "code_extension":
@@ -1046,6 +1085,8 @@ class ContractBuilder:
         input_type = inputs[0].type if inputs else "string"
         if task_type == "aggregation" and ("count" in prompt_lc or "колич" in prompt_lc):
             return "number"
+        if task_type == "boolean_comparison":
+            return "boolean"
         if task_type == "time_conversion":
             target = self._detect_time_target_format(prompt)
             return "number" if target == "unix" else "string"
@@ -1306,6 +1347,79 @@ class ContractBuilder:
             return object_lookup["items"]
         return None
 
+    def _select_boolean_comparison_inputs(
+        self, task_text: str, inventory: list[RuntimePathDescriptor], runtime_payload: dict
+    ) -> list[ContractInput]:
+        """For boolean_comparison tasks, select individual scalar numeric comparands by
+        matching inventory paths against keywords in the task text."""
+        prompt_tokens = set(self._tokenize(task_text))
+        candidates: list[tuple[int, RuntimePathDescriptor]] = []
+        for descriptor in inventory:
+            if descriptor.type_name not in ("number", "boolean", "string"):
+                continue
+            overlap = prompt_tokens & descriptor.tokens
+            if overlap:
+                candidates.append((len(overlap), descriptor))
+        candidates.sort(key=lambda x: (-x[0], x[1].path))
+        results: list[ContractInput] = []
+        seen_paths: set[str] = set()
+        for _, descriptor in candidates:
+            if descriptor.path in seen_paths:
+                continue
+            results.append(
+                ContractInput(
+                    name=descriptor.name,
+                    path=descriptor.path,
+                    source=descriptor.source,
+                    type=descriptor.type_name,
+                    required=True,
+                    sample_value=self._extract_sample_value(descriptor.path, runtime_payload),
+                )
+            )
+            seen_paths.add(descriptor.path)
+            if len(results) >= 3:
+                break
+        return results
+
+    def _infer_filter_fields(self, task_text: str, inputs: list[ContractInput]) -> list[str]:
+        """Extract field names to filter by from the task text and sample values."""
+        found: list[str] = []
+        text_lower = task_text.casefold()
+        # Look for quoted values or "по полю X" / "field X" patterns
+        for inp in inputs:
+            if inp.sample_value and isinstance(inp.sample_value, list):
+                # Collect all string keys that appear in the sample objects
+                candidate_keys: set[str] = set()
+                for obj in inp.sample_value:
+                    if isinstance(obj, dict):
+                        for k, v in obj.items():
+                            if isinstance(v, str) and v.casefold() in text_lower:
+                                candidate_keys.add(k)
+                found.extend(sorted(candidate_keys))
+        # Fallback: explicit "type" / "status" / "category" keywords in task text
+        if not found:
+            for keyword in ("type", "тип", "status", "статус", "category", "категория"):
+                if keyword in text_lower:
+                    for inp in inputs:
+                        if inp.sample_value and isinstance(inp.sample_value, list):
+                            for obj in inp.sample_value:
+                                if isinstance(obj, dict) and keyword in obj:
+                                    found.append(keyword)
+                                    break
+        return found
+
+    def _infer_aggregation_field(self, task_text: str, inputs: list[ContractInput]) -> str | None:
+        """Detect the numeric field name to aggregate over from the task text."""
+        text_lower = task_text.casefold()
+        for inp in inputs:
+            if inp.sample_value and isinstance(inp.sample_value, list):
+                for obj in inp.sample_value:
+                    if isinstance(obj, dict):
+                        for k, v in obj.items():
+                            if isinstance(v, (int, float)) and k.casefold() in text_lower:
+                                return k
+        return None
+
     def _infer_code_extension_mode(self, task_text: str, task: TaskEnvelope) -> str:
         existing_keys = self._existing_code_output_keys(task)
         new_key = self._infer_extension_output_key(task_text, existing_keys)
@@ -1403,6 +1517,17 @@ class ContractBuilder:
             }
         )
 
+    def _extract_sample_value(self, path: str, runtime_payload: dict) -> Any:
+        parts = path.split(".")
+        node: Any = runtime_payload
+        for part in parts:
+            if not isinstance(node, dict) or part not in node:
+                return None
+            node = node[part]
+        if isinstance(node, list) and len(node) > 3:
+            node = node[:3]
+        return node
+
     def _slugify_constraint(self, value: str) -> str:
         text = value.strip()
         if ":" in text:
@@ -1430,6 +1555,7 @@ class ContractBuilder:
             "code_extension": "Доработать existing_code без изменения контракта выхода",
             "stateful_update": f"Обновить state по данным из {primary_path} и вернуть {output_key}",
             "aggregation": f"Вычислить агрегат по данным из {primary_path} и вернуть {output_key}",
+            "boolean_comparison": f"Сравнить {primary_path} с пороговым значением и вернуть булево выражение сравнения в ключе {output_key}",
             "general_lowcode_task": f"Обработать данные из {primary_path} и вернуть {output_key}",
         }
         return templates.get(task_type, f"Сформировать {output_key} из {primary_path}")
@@ -1453,6 +1579,7 @@ class ContractBuilder:
             "code_extension": f"Сохранить совместимость по выходному ключу {output_key}",
             "stateful_update": f"Вернуть обновленное состояние в ключе {output_key}",
             "aggregation": f"Вернуть агрегированное значение в ключе {output_key}",
+            "boolean_comparison": f"Вернуть результат булевого сравнения (true/false) в ключе {output_key}; код должен использовать оператор сравнения, а не возвращать значение операнда",
         }
         return templates.get(task_type, f"Вернуть результат в ключе {output_key}")
 

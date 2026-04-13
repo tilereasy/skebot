@@ -490,6 +490,7 @@ class ContractInput(SchemaModel):
     source: NonEmptyString
     type: NonEmptyString
     required: bool
+    sample_value: Any | None = None
 
 
 class ContractOutput(SchemaModel):

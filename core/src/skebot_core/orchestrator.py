@@ -296,6 +296,30 @@ class PipelineOrchestrator:
         if review.decision == ReviewDecisionType.CLARIFY_USER:
             return self._result(job_id, "waiting_user_clarification")
         if review.decision == ReviewDecisionType.REGENERATE:
+            # Guard: if the reviewer has produced the same rejection fingerprint twice already,
+            # the contract builder cannot resolve it (likely a hallucinated requirement).
+            # Force-approve to unblock the pipeline rather than burning the full budget.
+            if self._regeneration_strategy_level(job_id, review) >= 3:
+                logger.warning(
+                    "contract_review_loop_guard job_id=%s: same rejection repeated ≥2 times, force-approving",
+                    job_id,
+                )
+                self._transition(
+                    job_id,
+                    next_stage=WorkflowStage.TEST_PLAN_GENERATION,
+                    status=AgentEventStatus.PENDING,
+                    summary=(
+                        "Contract review loop guard: reviewer повторил тот же rejection — "
+                        "принудительный approve для разблокировки pipeline"
+                    ),
+                    payload={
+                        "source": "contract_review_loop_guard",
+                        "review_id": str(review.review_id),
+                        "review_fingerprint": fingerprint_review_decision(review),
+                    },
+                )
+                return None
+
             regeneration_brief = self._build_regeneration_brief(
                 job_id=job_id,
                 review=review,
@@ -807,13 +831,29 @@ class PipelineOrchestrator:
         repair_no_progress = self._detect_repair_no_progress(job_id, repaired_candidate, repair_brief)
         if repair_no_progress is not None:
             if repaired_candidate.no_repair_applied:
-                # The LLM explicitly returned no changes.  Routing straight to
-                # REPAIR_ANALYSIS here would recycle the same stale execution result,
-                # causing root_cause to stay at CODE and keeping noop_streak from
-                # reaching the escalation threshold on real data.  Re-execute instead:
-                # this produces a fresh ExecutionResult that REPAIR_ANALYSIS can use
-                # to detect the stuck loop (noop_streak, _guard_stuck_repair_loop) and
-                # escalate correctly to TEST_PLAN or CONTRACT.
+                noop_streak = self._trailing_noop_repair_count(job_id)
+                if noop_streak >= 2:
+                    # Coder has refused to change the code twice already — re-execution
+                    # would produce an identical result and waste an iteration budget slot.
+                    # Skip straight to REPAIR_ANALYSIS: noop_streak >= 2 will trigger
+                    # escalation to TEST_PLAN or CONTRACT there.
+                    self._transition(
+                        job_id,
+                        next_stage=WorkflowStage.REPAIR_ANALYSIS,
+                        status=AgentEventStatus.PENDING,
+                        summary="Repeated no_repair_applied — пропуск execution, прямая эскалация в анализ",
+                        payload={
+                            "source": "noop_escalation_guard",
+                            "no_repair_applied": True,
+                            "noop_streak": noop_streak,
+                            "code_candidate_id": str(repaired_candidate.code_candidate_id),
+                            "code_candidate_version": repaired_candidate.version,
+                        },
+                    )
+                    return None
+                # First noop: re-execute to get a fresh ExecutionResult that
+                # REPAIR_ANALYSIS can use to detect the stuck loop via noop_streak
+                # and escalate correctly to TEST_PLAN or CONTRACT.
                 self._transition(
                     job_id,
                     next_stage=WorkflowStage.EXECUTION,

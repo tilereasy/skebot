@@ -257,6 +257,32 @@ class TestPlanner:
         oracle_type = (draft_case.oracle_type or "").strip() or self._default_oracle_for_kind(draft_case.kind)
         priority_value = draft_case.priority or ("high" if draft_case.kind != "negative" else "medium")
 
+        # Downgrade type_shape_validation:expected_input_type to compatibility_validation for
+        # task types where nil-on-invalid-input is not guaranteed.  time_conversion may return
+        # a safe fallback string; code_extension may ignore the input path entirely.
+        _no_strict_nil_types = {"time_conversion", "code_extension"}
+        if (
+            oracle_type == "type_shape_validation"
+            and isinstance(expected_observable, dict)
+            and "expected_input_type" in expected_observable
+            and task_type in _no_strict_nil_types
+            and "nil_on_invalid_input" not in contract.constraints
+        ):
+            oracle_type = "compatibility_validation"
+            expected_observable = {"output_key": contract.outputs[0].name}
+
+        # Downgrade nil_empty_handling:missing_path for code_extension — the extended
+        # binding may not reference the missing path at all, returning its computed value
+        # rather than nil or raising an error.
+        if (
+            oracle_type == "nil_empty_handling"
+            and task_type == "code_extension"
+            and isinstance(expected_observable, dict)
+            and expected_observable.get("missing_path")
+        ):
+            oracle_type = "compatibility_validation"
+            expected_observable = {"output_key": contract.outputs[0].name}
+
         return TestPlanCase(
             case_id="DRAFT",
             title=title,
@@ -330,6 +356,14 @@ class TestPlanner:
             for edge in contract.edge_cases
             for token in ("отсутствует", "не соответствует типу", "empty", "пуст")
         ):
+            task_type = self._task_type(contract)
+            # For time_conversion and code_extension the contract typically does not specify
+            # nil-on-invalid-input behavior.  Generating an expected_input_type oracle that
+            # requires nil/error causes false negatives for safe fallback implementations.
+            # Only generate this case when nil_on_invalid_input is explicit in constraints.
+            _no_strict_nil_types = {"time_conversion", "code_extension"}
+            if task_type in _no_strict_nil_types and "nil_on_invalid_input" not in contract.constraints:
+                return cases
             result = list(cases)
             primary_input = contract.inputs[0]
             invalid_setup = copy.deepcopy(happy_setup)
@@ -447,6 +481,33 @@ class TestPlanner:
         edge_input = self._input_for_edge_case(contract, edge_case)
         input_setup = self._input_setup_for_edge_case(edge_case, happy_setup, edge_input)
         expected = self._expected_for_edge_case(contract, edge_case, edge_input, task_type)
+        oracle_type = self._oracle_for_edge_case(edge_case)
+
+        # For time_conversion and code_extension, the contract rarely specifies behavior on
+        # invalid input.  type_shape_validation:expected_input_type requires nil or error,
+        # but safe fallback implementations return a zero-date string (time_conversion) or
+        # ignore the missing path entirely (code_extension).  Downgrade to
+        # compatibility_validation — only check the output key is present.
+        _no_strict_nil_types = {"time_conversion", "code_extension"}
+        if (
+            oracle_type == "type_shape_validation"
+            and task_type in _no_strict_nil_types
+            and "nil_on_invalid_input" not in contract.constraints
+        ):
+            oracle_type = "compatibility_validation"
+            expected = {"output_key": contract.outputs[0].name}
+
+        # For code_extension, extended bindings may not reference the missing wf.vars path
+        # at all (e.g., they replicate the logic of existing_code with hardcoded values).
+        # nil_empty_handling:missing_path requires nil return, but an extension that ignores
+        # the path returns its computed value.  Downgrade to compatibility_validation.
+        if (
+            oracle_type == "nil_empty_handling"
+            and task_type == "code_extension"
+            and expected.get("missing_path")
+        ):
+            oracle_type = "compatibility_validation"
+            expected = {"output_key": contract.outputs[0].name}
 
         return TestPlanCase(
             case_id="EDGE",
@@ -455,7 +516,7 @@ class TestPlanner:
             purpose=f"Проверить edge case: {edge_case}",
             input_setup=input_setup,
             expected_observable=expected,
-            oracle_type=self._oracle_for_edge_case(edge_case),
+            oracle_type=oracle_type,
             priority=Priority.HIGH if edge_kind == TestCaseKind.EDGE else Priority.MEDIUM,
         )
 
@@ -496,6 +557,11 @@ class TestPlanner:
         return payload
 
     def _sample_value_for_input(self, input_item, contract: Contract) -> Any:
+        if input_item.sample_value is not None:
+            sample = input_item.sample_value
+            if isinstance(sample, list) and len(sample) > 3:
+                sample = sample[:3]
+            return sample
         path_tokens = self._tokenize(" ".join((input_item.name, input_item.path)))
         type_name = input_item.type
         selection_fields = self._selection_fields(contract)
@@ -604,6 +670,31 @@ class TestPlanner:
             if fields:
                 return self._project_fields(primary_value, fields)
         if task_type == "filtering" and isinstance(primary_value, list):
+            filter_field = self._constraint_value(contract, "filter_field:")
+            if filter_field:
+                fields = [f.strip() for f in filter_field.split("|")]
+                goal_words = set(goal_text.split())
+                for f in fields:
+                    if any(w in goal_words or w in goal_text for w in (f.casefold(),)):
+                        # Find accepted values from the goal text or sample data
+                        sample_vals: set[str] = set()
+                        for item in primary_value:
+                            if isinstance(item, dict) and f in item:
+                                v = str(item[f]).casefold()
+                                if v in goal_text:
+                                    sample_vals.add(str(item[f]))
+                        if sample_vals:
+                            return [
+                                item for item in primary_value
+                                if isinstance(item, dict) and str(item.get(f, "")) in sample_vals
+                            ]
+                # No accepted values found — return all non-empty items for that field
+                return [
+                    item for item in primary_value
+                    if isinstance(item, dict) and any(
+                        item.get(f) not in (None, "", 0, False) for f in fields
+                    )
+                ]
             if "active" in output_name or "актив" in goal_text:
                 return [item for item in primary_value if isinstance(item, dict) and item.get("active")]
         if task_type == "structure_transformation" and isinstance(primary_value, list):
@@ -640,6 +731,17 @@ class TestPlanner:
                 return len(primary_value)
             if "sum" in output_name or "сумм" in goal_text:
                 return sum(item for item in primary_value if isinstance(item, (int, float)))
+        if task_type == "boolean_comparison" and len(contract.inputs) >= 2:
+            secondary_input = contract.inputs[1]
+            secondary_value = self._get_path(input_setup, secondary_input.path)
+            if isinstance(primary_value, (int, float)) and isinstance(secondary_value, (int, float)):
+                # Infer comparison direction from goal text
+                if any(w in goal_text for w in ("больше", "greater", "exceeds", "превышает", ">")):
+                    return primary_value > secondary_value
+                if any(w in goal_text for w in ("меньше", "less", "<")):
+                    return primary_value < secondary_value
+                # Default: greater-than comparison
+                return primary_value > secondary_value
         return None
 
     def _edge_case_kind(self, edge_case: str) -> TestCaseKind:
