@@ -358,7 +358,7 @@ document.getElementById('volSlider').addEventListener('input', e => {
 
 /* ══ CHAT ══ */
 window.abortCtrl=null;
-const API_BASE=window.location.origin;
+const API_BASE="http://localhost:8000";
 document.getElementById('chatInput').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMsg();}});
 document.getElementById('chatInput2').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMsg2();}});
 
@@ -402,12 +402,27 @@ async function sendMsg(){
   aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;stop.style.display='none';
 }
 
-function sendMsg2(){
+async function sendMsg2(){
   const inp=document.getElementById('chatInput2');
   const val=inp.value.trim();if(!val)return;
-  inp.value='';
+  inp.value='';inp.disabled=true;
   appendMsg('chatMessages2','user',val);
-  setTimeout(()=>{appendMsg('chatMessages2','ai','Понял! Сейчас разберём...');},400);
+  const aiDiv=appendMsg('chatMessages2','ai','<span class="out-dim">...</span>',true);
+  try{
+    window.abortCtrl=new AbortController();
+    const res=await fetch(API_BASE+'/api/chat',{method:'POST',signal:window.abortCtrl.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({message:val,code:getCode(),wf_context:getCtx()})});
+    if(!res.ok)throw new Error('HTTP '+res.status);
+    const ct=res.headers.get('content-type')||'';
+    if(ct.includes('event-stream')||ct.includes('text/plain')){
+      const reader=res.body.getReader(),dec=new TextDecoder();let full='';aiDiv.innerHTML='';
+      while(true){const{done,value}=await reader.read();if(done)break;const chunk=dec.decode(value,{stream:true});for(const line of chunk.split('\n')){if(line.startsWith('data: ')){const d=line.slice(6);if(d==='[DONE]')break;try{full+=JSON.parse(d).content??d}catch{full+=d}}else if(!line.startsWith(':')&&line.trim()){full+=chunk;break;}}aiDiv.innerHTML=renderAi(full);document.getElementById('chatMessages2').scrollTop=99999;}
+      aiDiv.innerHTML=renderAi(full);
+    }else{const data=await res.json();aiDiv.innerHTML=renderAi(data.content??data.message??data.response??JSON.stringify(data));}
+  }catch(e){
+    if(e.name==='AbortError')aiDiv.innerHTML+='<br><span class="out-dim">-- остановлено</span>';
+    else aiDiv.innerHTML=`<span style="color:#f87171">Ошибка: ${esc(e.message)}</span>`;
+  }
+  aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;
 }
 
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&window.abortCtrl)window.abortCtrl.abort();});
