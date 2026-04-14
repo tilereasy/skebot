@@ -586,19 +586,31 @@ class ContractBuilder:
                 descriptor = self._match_descriptor_by_name(item.name, inventory)
             if descriptor is None and selected_descriptors:
                 descriptor = selected_descriptors[0]
-            if descriptor is None or descriptor.path in seen_paths:
-                continue
-            results.append(
-                ContractInput(
-                    name=self._normalize_name(item.name) or descriptor.name,
-                    path=descriptor.path,
-                    source=descriptor.source,
-                    type=self._normalize_type_name(item.type) or descriptor.type_name,
-                    required=item.required,
-                    sample_value=self._extract_sample_value(descriptor.path, runtime_payload),
+            if descriptor is not None and descriptor.path not in seen_paths:
+                results.append(
+                    ContractInput(
+                        name=self._normalize_name(item.name) or descriptor.name,
+                        path=descriptor.path,
+                        source=descriptor.source,
+                        type=self._normalize_type_name(item.type) or descriptor.type_name,
+                        required=item.required,
+                        sample_value=self._extract_sample_value(descriptor.path, runtime_payload),
+                    )
                 )
-            )
-            seen_paths.add(descriptor.path)
+                seen_paths.add(descriptor.path)
+            elif descriptor is None and item.path and not self._is_vague(item.path) and item.path not in seen_paths:
+                # No inventory match — no runtime context provided. Build input directly from draft.
+                results.append(
+                    ContractInput(
+                        name=self._normalize_name(item.name) or item.path.split(".")[-1],
+                        path=item.path,
+                        source=item.source or "runtime",
+                        type=self._normalize_type_name(item.type) or "unknown",
+                        required=item.required,
+                        sample_value=None,
+                    )
+                )
+                seen_paths.add(item.path)
 
         for descriptor in selected_descriptors:
             if descriptor.path in seen_paths:
@@ -614,6 +626,20 @@ class ContractBuilder:
                 )
             )
             seen_paths.add(descriptor.path)
+
+        if not results:
+            # Completely context-free task (no runtime_payload, no matching descriptors).
+            # Insert a minimal placeholder so Contract.inputs validation passes.
+            results.append(
+                ContractInput(
+                    name="vars",
+                    path="wf.vars",
+                    source="runtime",
+                    type="object",
+                    required=False,
+                    sample_value=None,
+                )
+            )
 
         return results
 

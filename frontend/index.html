@@ -252,6 +252,15 @@
         </div>
         <div id="chatView" style="display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden">
           <div class="chat-messages" id="chatMessages" style="flex:1;min-height:0"></div>
+          <div style="display:flex;align-items:center;gap:6px;padding:4px 10px 0;font-size:10px;color:var(--text2)">
+            <label style="display:flex;align-items:center;gap:5px;cursor:pointer;user-select:none">
+              <input type="checkbox" id="chkAdvancedMode" onchange="syncAdvancedMode(this.checked)" style="display:none">
+              <span id="advToggle" style="display:inline-flex;align-items:center;width:28px;height:15px;background:var(--border);border-radius:8px;cursor:pointer;transition:background .2s;position:relative">
+                <span id="advThumb" style="width:11px;height:11px;background:#fff;border-radius:50%;position:absolute;left:2px;transition:left .2s"></span>
+              </span>
+              <span>Продвинутый режим</span>
+            </label>
+          </div>
           <div class="chat-input-row">
             <button class="chat-attach" title="Прикрепить">+</button>
             <input class="chat-input" id="chatInput" placeholder="Спроси что-нибудь..." />
@@ -282,6 +291,14 @@
               <span class="chat-tab active" style="cursor:default">Чат</span>
             </div>
             <div class="chat-messages" id="chatMessages2" style="flex:1;min-height:0"></div>
+            <div style="display:flex;align-items:center;gap:6px;padding:4px 10px 0;font-size:10px;color:var(--text2)">
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;user-select:none">
+                <span id="advToggle2" style="display:inline-flex;align-items:center;width:28px;height:15px;background:var(--border);border-radius:8px;cursor:pointer;transition:background .2s;position:relative" onclick="syncAdvancedMode(!window._advancedMode)">
+                  <span id="advThumb2" style="width:11px;height:11px;background:#fff;border-radius:50%;position:absolute;left:2px;transition:left .2s"></span>
+                </span>
+                <span>Продвинутый режим</span>
+              </label>
+            </div>
             <div class="chat-input-row" style="border-radius:0 0 var(--radius) var(--radius)">
               <button class="chat-attach">+</button>
               <input class="chat-input" id="chatInput2" placeholder="Спроси что-нибудь..." />

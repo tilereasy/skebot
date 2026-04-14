@@ -22,9 +22,12 @@ class ChatRequest(BaseModel):
     code: str | None = None
     wf_context: dict | None = None
     runtime_payload: dict | None = None
+    fast_mode: bool = True
 
 
-def create_task_envelope_from_chat(message: str, runtime_payload: dict | None = None) -> TaskEnvelope:
+def create_task_envelope_from_chat(
+    message: str, runtime_payload: dict | None = None, fast_mode: bool = True
+) -> TaskEnvelope:
     """Создает TaskEnvelope из чат-сообщения пользователя."""
     task_id = uuid4()
     session_id = uuid4()
@@ -47,6 +50,7 @@ def create_task_envelope_from_chat(message: str, runtime_payload: dict | None = 
         auto_repair=True,
         enable_retrieval=True,
         generate_md_explanation=False,
+        fast_mode=fast_mode,
     )
 
     return TaskEnvelope(
@@ -88,6 +92,7 @@ async def chat(req: ChatRequest, request: Request, background_tasks: BackgroundT
     task_envelope = create_task_envelope_from_chat(
         message=req.message,
         runtime_payload=req.runtime_payload,
+        fast_mode=req.fast_mode,
     )
 
     # Создаем сессию (ui_settings обязательный параметр)

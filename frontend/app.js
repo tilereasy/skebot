@@ -474,7 +474,24 @@ document.getElementById('volSlider').addEventListener('input', e => {
 window.abortCtrl=null;
 window.activeJobId=null;
 window.pollingInterval=null;
+window._advancedMode=false;
 const API_BASE="http://localhost:8000";
+
+function syncAdvancedMode(on){
+  window._advancedMode=!!on;
+  const chk=document.getElementById('chkAdvancedMode');
+  if(chk)chk.checked=on;
+  const accent=getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()||'#818cf8';
+  ['advToggle','advToggle2'].forEach(id=>{
+    const el=document.getElementById(id);
+    if(el)el.style.background=on?accent:'var(--border)';
+  });
+  ['advThumb','advThumb2'].forEach(id=>{
+    const el=document.getElementById(id);
+    if(el)el.style.left=on?'15px':'2px';
+  });
+}
+document.getElementById('chkAdvancedMode')?.addEventListener('change',e=>syncAdvancedMode(e.target.checked));
 document.getElementById('chatInput').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMsg();}});
 document.getElementById('chatInput2').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMsg2();}});
 
@@ -636,6 +653,12 @@ async function fetchJobResult(jobId){
     const status=data.job?.status;
     // Определяем завершение по статусу job
     const completed=data.job&&['completed','failed','stopped','aborted'].includes(status);
+    // Проверяем lint_warn в последнем событии
+    let lint_warn=false;
+    if(completed&&data.events&&data.events.length>0){
+      const lastEvt=data.events[data.events.length-1];
+      if(lastEvt?.payload?.lint_warn)lint_warn=true;
+    }
     // Если ждем уточнений — подгружаем вопросы
     let clarifications=[];
     if(status==='waiting_user_clarification'){
@@ -650,6 +673,7 @@ async function fetchJobResult(jobId){
       current_stage:data.job?.current_stage,
       code:code,
       completed:completed,
+      lint_warn:lint_warn,
       waiting_clarification:status==='waiting_user_clarification',
       clarifications:clarifications,
     };
@@ -750,7 +774,8 @@ async function sendMsg(){
         message:val,
         code:getCode(),
         wf_context:getCtx(),
-        runtime_payload:runtimePayload
+        runtime_payload:runtimePayload,
+        fast_mode:!window._advancedMode,
       })
     });
 
@@ -790,10 +815,11 @@ async function sendMsg(){
         if(result&&result.completed){
           stopPolling();
           if(result.code){
-            aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(result.status)}</span>`;
+            const lintMsg=result.lint_warn?'<br><span style="color:#fbbf24;font-size:10px">⚠ линтер не прошёл, код возвращён как есть</span>':'';
+            aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(result.status)}</span>${lintMsg}`;
             applyPipelineCode(result.code);
           }else{
-            aiDiv.innerHTML=`<span style="color:#f87171">Задача завершена без кода</span><br><span class="out-dim">${esc(result.stop_reason||result.status)}</span>`;
+            aiDiv.innerHTML=`<span style="color:#f87171">Задача завершена без кода</span><br><span class="out-dim">${esc(result.status)}</span>`;
           }
           aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;stop.style.display='none';
         }else if(result&&result.waiting_clarification&&result.clarifications.length>0){
@@ -842,7 +868,8 @@ async function sendMsg2(){
         message:val,
         code:getCode(),
         wf_context:getCtx(),
-        runtime_payload:runtimePayload
+        runtime_payload:runtimePayload,
+        fast_mode:!window._advancedMode,
       })
     });
 
@@ -882,10 +909,11 @@ async function sendMsg2(){
         if(result&&result.completed){
           stopPolling();
           if(result.code){
-            aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(result.status)}</span>`;
+            const lintMsg=result.lint_warn?'<br><span style="color:#fbbf24;font-size:10px">⚠ линтер не прошёл, код возвращён как есть</span>':'';
+            aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(result.status)}</span>${lintMsg}`;
             applyPipelineCode(result.code);
           }else{
-            aiDiv.innerHTML=`<span style="color:#f87171">Задача завершена без кода</span><br><span class="out-dim">${esc(result.stop_reason||result.status)}</span>`;
+            aiDiv.innerHTML=`<span style="color:#f87171">Задача завершена без кода</span><br><span class="out-dim">${esc(result.status)}</span>`;
           }
           aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;
         }else if(result&&result.waiting_clarification&&result.clarifications.length>0){
@@ -936,6 +964,7 @@ window.addComments=addComments;
 window.sendMsg=sendMsg;
 window.sendMsg2=sendMsg2;
 window.submitClarification=submitClarification;
+window.syncAdvancedMode=syncAdvancedMode;
 window.toggleLofi=toggleLofi;
 window.lofiToggle=lofiToggle;
 window.lofiPrev=lofiPrev;

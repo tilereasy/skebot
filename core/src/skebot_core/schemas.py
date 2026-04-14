@@ -460,6 +460,7 @@ class UISettings(SchemaModel):
     auto_repair: bool
     enable_retrieval: bool
     generate_md_explanation: bool
+    fast_mode: bool = True
 
 
 class TaskEnvelope(SchemaModel):

@@ -258,26 +258,35 @@ class PipelineOrchestrator:
             job_id=job_id,
         )
         no_progress = self._detect_contract_no_progress(job_id, contract, regeneration_brief)
-        self._transition(
-            job_id,
-            next_stage=WorkflowStage.CONTRACT_REVIEW,
-            status=AgentEventStatus.PENDING,
-            summary="Контракт собран, переход к Contract Reviewer",
-            payload={
-                "contract_id": str(contract.contract_id),
-                "contract_version": contract.version,
-                **(
-                    {
-                        "source": "no_progress_guard",
-                        "no_progress": True,
-                        "artifact_fingerprint": no_progress["artifact_fingerprint"],
-                        "review_fingerprint": no_progress["review_fingerprint"],
-                    }
-                    if no_progress is not None
-                    else {}
-                ),
-            },
-        )
+        if task.ui_settings.fast_mode:
+            self._transition(
+                job_id,
+                next_stage=WorkflowStage.CODE_GENERATION,
+                status=AgentEventStatus.PENDING,
+                summary="[Быстрый режим] Контракт собран, переход сразу к генерации кода",
+                payload={"contract_id": str(contract.contract_id), "contract_version": contract.version},
+            )
+        else:
+            self._transition(
+                job_id,
+                next_stage=WorkflowStage.CONTRACT_REVIEW,
+                status=AgentEventStatus.PENDING,
+                summary="Контракт собран, переход к Contract Reviewer",
+                payload={
+                    "contract_id": str(contract.contract_id),
+                    "contract_version": contract.version,
+                    **(
+                        {
+                            "source": "no_progress_guard",
+                            "no_progress": True,
+                            "artifact_fingerprint": no_progress["artifact_fingerprint"],
+                            "review_fingerprint": no_progress["review_fingerprint"],
+                        }
+                        if no_progress is not None
+                        else {}
+                    ),
+                },
+            )
         return None
 
     def _run_contract_review(self, job_id: UUID | str, task: TaskEnvelope) -> OrchestrationResult | None:
@@ -494,13 +503,22 @@ class PipelineOrchestrator:
                 edit_context=self._contract_edit_context(task, contract),
                 job_id=job_id,
             )
-        self._transition(
-            job_id,
-            next_stage=WorkflowStage.TEST_GENERATION,
-            status=AgentEventStatus.PENDING,
-            summary="Код сгенерирован, переход к Tester",
-            payload={"code_candidate_id": str(candidate.code_candidate_id), "code_candidate_version": candidate.version},
-        )
+        if task.ui_settings.fast_mode:
+            self._transition(
+                job_id,
+                next_stage=WorkflowStage.EXECUTION,
+                status=AgentEventStatus.PENDING,
+                summary="[Быстрый режим] Код сгенерирован, переход к линтеру",
+                payload={"code_candidate_id": str(candidate.code_candidate_id), "code_candidate_version": candidate.version},
+            )
+        else:
+            self._transition(
+                job_id,
+                next_stage=WorkflowStage.TEST_GENERATION,
+                status=AgentEventStatus.PENDING,
+                summary="Код сгенерирован, переход к Tester",
+                payload={"code_candidate_id": str(candidate.code_candidate_id), "code_candidate_version": candidate.version},
+            )
 
     def _run_test_generation(self, job_id: UUID | str, task: TaskEnvelope) -> OrchestrationResult | None:
         self._mark_stage_started(job_id, WorkflowStage.TEST_GENERATION, "Orchestrator запускает Tester")
@@ -562,8 +580,64 @@ class PipelineOrchestrator:
         )
         return None
 
+    def _run_fast_lint(self, job_id: UUID | str, task: TaskEnvelope) -> OrchestrationResult | None:
+        """Fast mode: run luacheck/luac only, no test suite. Max 3 repair iterations."""
+        code_candidate = self._latest_artifact_model(job_id, self._config.code_artifact_type, CodeCandidate)
+        execution_result = self._executor_client.execute(
+            ExecuteRequest(
+                code_candidate=code_candidate,
+                lint_only=True,
+                mode=ExecutionMode(code_candidate.mode.value),
+                job_id=UUID(str(job_id)),
+            )
+        )
+        if execution_result.status == ExecutionStatus.PASSED:
+            self._transition(
+                job_id,
+                next_stage=WorkflowStage.COMPLETED,
+                status=AgentEventStatus.COMPLETED,
+                summary="[Быстрый режим] Линтер прошёл, код готов",
+                payload={"execution_id": str(execution_result.execution_id)},
+            )
+            return self._result(job_id, "pipeline_completed")
+
+        # Lint failed — check repair limit
+        repair_briefs = self._artifact_store.list_job_artifacts(
+            job_id, artifact_type=self._config.repair_brief_artifact_type
+        )
+        if len(repair_briefs) >= 3:
+            self._transition(
+                job_id,
+                next_stage=WorkflowStage.COMPLETED,
+                status=AgentEventStatus.COMPLETED,
+                summary="[Быстрый режим] Достигнут лимит попыток исправления. Код возвращён с предупреждением о линтере.",
+                payload={"execution_id": str(execution_result.execution_id), "lint_warn": True},
+            )
+            return self._result(job_id, "fast_mode_lint_warn")
+
+        if not task.ui_settings.auto_repair:
+            self._artifact_store.append_event(
+                job_id,
+                stage=WorkflowStage.EXECUTION,
+                status=AgentEventStatus.COMPLETED,
+                summary="[Быстрый режим] Линтер не прошёл, автоисправление отключено",
+                payload={"execution_id": str(execution_result.execution_id), "lint_warn": True},
+            )
+            return self._result(job_id, "fast_mode_lint_warn")
+
+        self._transition(
+            job_id,
+            next_stage=WorkflowStage.REPAIR_ANALYSIS,
+            status=AgentEventStatus.PENDING,
+            summary="[Быстрый режим] Линтер выявил ошибки, переход к анализу",
+            payload={"execution_id": str(execution_result.execution_id)},
+        )
+        return None
+
     def _run_execution(self, job_id: UUID | str, task: TaskEnvelope) -> OrchestrationResult | None:
         self._mark_stage_started(job_id, WorkflowStage.EXECUTION, "Orchestrator отправляет suite в Executor")
+        if task.ui_settings.fast_mode:
+            return self._run_fast_lint(job_id, task)
         code_candidate = self._latest_artifact_model(job_id, self._config.code_artifact_type, CodeCandidate)
         test_suite = self._latest_artifact_model(job_id, self._config.generated_suite_artifact_type, type_hint=Any)
         execution_result = self._executor_client.execute(
@@ -878,7 +952,7 @@ class PipelineOrchestrator:
                 },
             )
             return None
-        if repaired_candidate.interface_summary.output_binding_keys != latest_candidate.interface_summary.output_binding_keys:
+        if not task.ui_settings.fast_mode and repaired_candidate.interface_summary.output_binding_keys != latest_candidate.interface_summary.output_binding_keys:
             self._transition(
                 job_id,
                 next_stage=WorkflowStage.TEST_GENERATION,
@@ -891,7 +965,7 @@ class PipelineOrchestrator:
             job_id,
             next_stage=WorkflowStage.EXECUTION,
             status=AgentEventStatus.PENDING,
-            summary="Исправленный код готов, переход к повторному исполнению",
+            summary="Исправленный код готов, переход к повторному исполнению" if not task.ui_settings.fast_mode else "[Быстрый режим] Исправленный код готов, переход к линтеру",
             payload={"code_candidate_version": repaired_candidate.version},
         )
         return None
