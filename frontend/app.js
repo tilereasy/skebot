@@ -83,7 +83,9 @@ function applySplitOutput(){
   }
 }
 function applySplitChat(){
-  const on=document.getElementById('chkSplitChat').checked;
+  const chk = document.getElementById('chkSplitChat');
+  if (!chk) return;
+  const on=chk.checked;
   document.getElementById('chatTabs').style.display=on?'none':'flex';
   document.getElementById('chatSplit').style.display=on?'block':'none';
 }
@@ -174,9 +176,16 @@ function getCode(){
     :document.getElementById('editorTextarea').value.trim();
 }
 function getCtx(){
-  const raw=document.getElementById('chkSplitChat').checked
-    ?document.getElementById('ctxEditor2').value
-    :document.getElementById('ctxEditor').value;
+  const ctxEditor = document.getElementById('ctxEditor');
+  const ctxEditor2 = document.getElementById('ctxEditor2');
+  let raw = '';
+  if (ctxEditor && ctxEditor.offsetParent !== null) {
+    raw = ctxEditor.value;
+  } else if (ctxEditor2 && ctxEditor2.offsetParent !== null) {
+    raw = ctxEditor2.value;
+  } else {
+    raw = ctxEditor ? ctxEditor.value : (ctxEditor2 ? ctxEditor2.value : '{}');
+  }
   try{return JSON.parse(raw||'{}');}catch(e){return{};}
 }
 function setOutput(html){
@@ -378,6 +387,8 @@ document.getElementById('volSlider').addEventListener('input', e => {
 
 /* ══ CHAT ══ */
 window.abortCtrl=null;
+window.activeJobId=null;
+window.pollingInterval=null;
 const API_BASE="http://localhost:8000";
 document.getElementById('chatInput').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMsg();}});
 document.getElementById('chatInput2').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMsg2();}});
@@ -398,24 +409,227 @@ function renderAi(text){
     .replace(/\n/g,'<br>');
 }
 
+// Получить runtime_payload из поля контекст
+function getRuntimePayload(){
+  const ctxEditor = document.getElementById('ctxEditor');
+  const ctxEditor2 = document.getElementById('ctxEditor2');
+  // Берем значение из видимого редактора или из обоих
+  let raw = '';
+  if (ctxEditor && ctxEditor.offsetParent !== null) {
+    raw = ctxEditor.value;
+  } else if (ctxEditor2 && ctxEditor2.offsetParent !== null) {
+    raw = ctxEditor2.value;
+  } else {
+    // Fallback: берем из любого доступного
+    raw = ctxEditor ? ctxEditor.value : (ctxEditor2 ? ctxEditor2.value : '{}');
+  }
+  try{return JSON.parse(raw||'{}');}catch(e){return{};}
+}
+
+// Обновить JSON поле с кодом в JSON обертке
+function updateJsonOutput(code){
+  if(!code)return;
+  const jsonWrapper={
+    result:code,
+    timestamp:new Date().toISOString()
+  };
+  const html=`<span style="color:var(--text2)">${esc(JSON.stringify(jsonWrapper, null, 2))}</span>`;
+  setJsonOutput(html);
+}
+
+// Обновить Lua поле с кодом без обертки
+function updateLuaOutput(code){
+  if(!code)return;
+  // Устанавливаем код в оба редактора
+  document.getElementById('editorTextarea').value=code;
+  document.getElementById('editorTextarea2').value=code;
+}
+
+// Поллинг events для "Действия агента" через /jobs/{job_id}/history
+async function pollJobEvents(jobId){
+  try{
+    const res=await fetch(`${API_BASE}/jobs/${jobId}/history`);
+    if(!res.ok){
+      console.warn('Poll HTTP error:',res.status);
+      return;
+    }
+    const data=await res.json();
+    console.log('Poll data:',data);
+    if(data.events&&data.events.length>0){
+      updateAgentActions(data.events);
+    }else if(data.events){
+      // Показываем что поллинг работает, но events пока нет
+      const container=document.getElementById('deepPane');
+      if(container){
+        const contentArea=container.querySelector('.output-area');
+        if(contentArea&&contentArea.innerHTML.includes('ожидание')){
+          contentArea.innerHTML='<span class="out-dim">-- ожидание действий агента (polling active)...</span>';
+        }
+      }
+    }
+  }catch(e){
+    console.warn('Poll events error:',e);
+  }
+}
+
+// Обновить поле "Действия агента"
+function updateAgentActions(events){
+  console.log('updateAgentActions called with',events.length,'events');
+  const container=document.getElementById('deepPane');
+  if(!container){
+    console.warn('deepPane not found');
+    return;
+  }
+  const contentArea=container.querySelector('.output-area');
+  if(!contentArea){
+    console.warn('output-area not found in deepPane');
+    return;
+  }
+
+  const html=events.map(e=>{
+    const stage=e.stage||'unknown';
+    const status=e.status||'unknown';
+    const summary=e.summary||'';
+    const time=e.created_at?new Date(e.created_at).toLocaleTimeString():'';
+    const statusColor=status==='completed'?'#34d399':status==='failed'?'#f87171':'#818cf8';
+    return `<div style="margin-bottom:8px;padding:8px;background:var(--bg2);border-radius:var(--radius);font-size:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+        <span style="color:var(--accent);font-weight:600;">${esc(stage)}</span>
+        <span style="color:${statusColor};font-size:11px;">${esc(status)}</span>
+      </div>
+      <div style="color:var(--text);margin-bottom:4px;">${esc(summary)}</div>
+      <div style="color:var(--text3);font-size:10px;">${esc(time)}</div>
+    </div>`;
+  }).join('');
+
+  contentArea.innerHTML=html||'<span class="out-dim">-- ожидание действий агента...</span>';
+}
+
+// Получить результат job через /jobs/{job_id}/history
+async function fetchJobResult(jobId){
+  try{
+    const res=await fetch(`${API_BASE}/jobs/${jobId}/history`);
+    if(!res.ok)return null;
+    const data=await res.json();
+    // Извлекаем код из артефактов
+    let code=null;
+    if(data.artifacts){
+      for(const artifact of data.artifacts){
+        if(artifact.artifact_type==='code_candidate'&&artifact.payload_json){
+          code=artifact.payload_json.code||null;
+          break;
+        }
+      }
+    }
+    // Определяем завершение по статусу job
+    const completed=data.job&&['completed','failed','stopped'].includes(data.job.status);
+    return{
+      job_id:jobId,
+      status:data.job?.status,
+      current_stage:data.job?.current_stage,
+      code:code,
+      completed:completed
+    };
+  }catch(e){
+    console.warn('Fetch result error:',e);
+    return null;
+  }
+}
+
+// Остановить поллинг
+function stopPolling(){
+  if(window.pollingInterval){
+    clearInterval(window.pollingInterval);
+    window.pollingInterval=null;
+  }
+  window.activeJobId=null;
+}
+
 async function sendMsg(){
   const inp=document.getElementById('chatInput');
   const val=inp.value.trim();if(!val)return;
   inp.value='';inp.disabled=true;
   appendMsg('chatMessages','user',val);
-  const aiDiv=appendMsg('chatMessages','ai','<span class="out-dim">...</span>',true);
+  const aiDiv=appendMsg('chatMessages','ai','<span class="out-dim">Запуск задачи...</span>',true);
   const stop=document.getElementById('stopBtn');
+
+  // Останавливаем предыдущий поллинг
+  stopPolling();
+
   try{
     window.abortCtrl=new AbortController();stop.style.display='';
-    const res=await fetch(API_BASE+'/api/chat',{method:'POST',signal:window.abortCtrl.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({message:val,code:getCode(),wf_context:getCtx()})});
+
+    // Получаем runtime_payload из поля контекст
+    const runtimePayload=getRuntimePayload();
+
+    const res=await fetch(API_BASE+'/api/chat',{
+      method:'POST',
+      signal:window.abortCtrl.signal,
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        message:val,
+        code:getCode(),
+        wf_context:getCtx(),
+        runtime_payload:runtimePayload
+      })
+    });
+
     if(!res.ok)throw new Error('HTTP '+res.status);
-    const ct=res.headers.get('content-type')||'';
-    if(ct.includes('event-stream')||ct.includes('text/plain')){
-      const reader=res.body.getReader(),dec=new TextDecoder();let full='';aiDiv.innerHTML='';
-      while(true){const{done,value}=await reader.read();if(done)break;const chunk=dec.decode(value,{stream:true});for(const line of chunk.split('\n')){if(line.startsWith('data: ')){const d=line.slice(6);if(d==='[DONE]')break;try{full+=JSON.parse(d).content??d}catch{full+=d}}else if(!line.startsWith(':')&&line.trim()){full+=chunk;break;}}aiDiv.innerHTML=renderAi(full);document.getElementById('chatMessages').scrollTop=99999;}
-      aiDiv.innerHTML=renderAi(full);
-    }else{const data=await res.json();aiDiv.innerHTML=renderAi(data.content??data.message??data.response??JSON.stringify(data));}
+    const data=await res.json();
+    console.log('Chat response:',data);
+
+    if(data.job_id){
+      window.activeJobId=data.job_id;
+
+      // Если код сразу есть в ответе - показываем сразу
+      if(data.code){
+        aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(data.status)}</span>`;
+        updateJsonOutput(data.code);
+        updateLuaOutput(data.code);
+        aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;stop.style.display='none';
+        return;
+      }
+
+      aiDiv.innerHTML=`<span style="color:var(--accent)">Задача запущена</span><br><span class="out-dim">Job ID: ${esc(data.job_id)}</span>`;
+
+      // Переключаемся на вкладку "Действия агента" и показываем сообщение
+      switchOutputTab('deep');
+      const deepPane=document.getElementById('deepPane');
+      if(deepPane){
+        const contentArea=deepPane.querySelector('.output-area');
+        if(contentArea){
+          contentArea.innerHTML=`<span class="out-dim">-- запущена задача ${esc(data.job_id)}, ожидание events...</span>`;
+        }
+      }
+
+      // Запускаем поллинг events через /jobs/{job_id}/history
+      window.pollingInterval=setInterval(()=>pollJobEvents(data.job_id),1000);
+
+      // Ждем завершения и получаем результат
+      const checkCompletion=async()=>{
+        const result=await fetchJobResult(data.job_id);
+        if(result&&result.completed){
+          stopPolling();
+          if(result.code){
+            aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(result.status)}</span>`;
+            // Обновляем JSON поле (код в JSON обертке)
+            updateJsonOutput(result.code);
+            // Обновляем Lua поле (код без обертки)
+            updateLuaOutput(result.code);
+          }else{
+            aiDiv.innerHTML=`<span style="color:#f87171">Задача завершена без кода</span><br><span class="out-dim">${esc(result.stop_reason||result.status)}</span>`;
+          }
+        }else if(window.activeJobId===data.job_id){
+          // Продолжаем проверять
+          setTimeout(checkCompletion,2000);
+        }
+      };
+      setTimeout(checkCompletion,2000);
+    }else{
+      aiDiv.innerHTML=renderAi(data.content??data.message??JSON.stringify(data));
+    }
   }catch(e){
+    stopPolling();
     if(e.name==='AbortError')aiDiv.innerHTML+='<br><span class="out-dim">-- остановлено</span>';
     else aiDiv.innerHTML=`<span style="color:#f87171">Ошибка: ${esc(e.message)}</span>`;
   }
@@ -427,18 +641,85 @@ async function sendMsg2(){
   const val=inp.value.trim();if(!val)return;
   inp.value='';inp.disabled=true;
   appendMsg('chatMessages2','user',val);
-  const aiDiv=appendMsg('chatMessages2','ai','<span class="out-dim">...</span>',true);
+  const aiDiv=appendMsg('chatMessages2','ai','<span class="out-dim">Запуск задачи...</span>',true);
+
+  // Останавливаем предыдущий поллинг
+  stopPolling();
+
   try{
     window.abortCtrl=new AbortController();
-    const res=await fetch(API_BASE+'/api/chat',{method:'POST',signal:window.abortCtrl.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({message:val,code:getCode(),wf_context:getCtx()})});
+
+    // Получаем runtime_payload из поля контекст
+    const runtimePayload=getRuntimePayload();
+
+    const res=await fetch(API_BASE+'/api/chat',{
+      method:'POST',
+      signal:window.abortCtrl.signal,
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        message:val,
+        code:getCode(),
+        wf_context:getCtx(),
+        runtime_payload:runtimePayload
+      })
+    });
+
     if(!res.ok)throw new Error('HTTP '+res.status);
-    const ct=res.headers.get('content-type')||'';
-    if(ct.includes('event-stream')||ct.includes('text/plain')){
-      const reader=res.body.getReader(),dec=new TextDecoder();let full='';aiDiv.innerHTML='';
-      while(true){const{done,value}=await reader.read();if(done)break;const chunk=dec.decode(value,{stream:true});for(const line of chunk.split('\n')){if(line.startsWith('data: ')){const d=line.slice(6);if(d==='[DONE]')break;try{full+=JSON.parse(d).content??d}catch{full+=d}}else if(!line.startsWith(':')&&line.trim()){full+=chunk;break;}}aiDiv.innerHTML=renderAi(full);document.getElementById('chatMessages2').scrollTop=99999;}
-      aiDiv.innerHTML=renderAi(full);
-    }else{const data=await res.json();aiDiv.innerHTML=renderAi(data.content??data.message??data.response??JSON.stringify(data));}
+    const data=await res.json();
+    console.log('Chat response:',data);
+
+    if(data.job_id){
+      window.activeJobId=data.job_id;
+
+      // Если код сразу есть в ответе - показываем сразу
+      if(data.code){
+        aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(data.status)}</span>`;
+        updateJsonOutput(data.code);
+        updateLuaOutput(data.code);
+        aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;stop.style.display='none';
+        return;
+      }
+
+      aiDiv.innerHTML=`<span style="color:var(--accent)">Задача запущена</span><br><span class="out-dim">Job ID: ${esc(data.job_id)}</span>`;
+
+      // Переключаемся на вкладку "Действия агента" и показываем сообщение
+      switchOutputTab('deep');
+      const deepPane=document.getElementById('deepPane');
+      if(deepPane){
+        const contentArea=deepPane.querySelector('.output-area');
+        if(contentArea){
+          contentArea.innerHTML=`<span class="out-dim">-- запущена задача ${esc(data.job_id)}, ожидание events...</span>`;
+        }
+      }
+
+      // Запускаем поллинг events через /jobs/{job_id}/history
+      window.pollingInterval=setInterval(()=>pollJobEvents(data.job_id),1000);
+
+      // Ждем завершения и получаем результат
+      const checkCompletion=async()=>{
+        const result=await fetchJobResult(data.job_id);
+        if(result&&result.completed){
+          stopPolling();
+          if(result.code){
+            aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(result.status)}</span>`;
+            // Обновляем JSON поле (код в JSON обертке)
+            updateJsonOutput(result.code);
+            // Обновляем Lua поле (код без обертки)
+            updateLuaOutput(result.code);
+          }else{
+            aiDiv.innerHTML=`<span style="color:#f87171">Задача завершена без кода</span><br><span class="out-dim">${esc(result.stop_reason||result.status)}</span>`;
+          }
+        }else if(window.activeJobId===data.job_id){
+          // Продолжаем проверять
+          setTimeout(checkCompletion,2000);
+        }
+      };
+      setTimeout(checkCompletion,2000);
+    }else{
+      aiDiv.innerHTML=renderAi(data.content??data.message??JSON.stringify(data));
+    }
   }catch(e){
+    stopPolling();
     if(e.name==='AbortError')aiDiv.innerHTML+='<br><span class="out-dim">-- остановлено</span>';
     else aiDiv.innerHTML=`<span style="color:#f87171">Ошибка: ${esc(e.message)}</span>`;
   }

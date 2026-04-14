@@ -1,0 +1,52 @@
+[
+  {
+    "task": "2.1_last_email",
+    "result": {
+      "job_id": "2146803c-3571-4f6f-9c60-de34ac6d20d5",
+      "status": "completed",
+      "current_stage": "completed",
+      "iteration_count": 0,
+      "stop_reason": "pipeline_completed"
+    }
+  },
+  {
+    "task": "2.2_try_counter",
+    "result": {
+      "job_id": "6e017a23-1951-483f-adbd-0cdb76e24421",
+      "status": "aborted",
+      "current_stage": "repair_analysis",
+      "iteration_count": 9,
+      "stop_reason": "contract_regeneration_limit_exhausted"
+    }
+  },
+  {
+    "task": "custom_1_concat",
+    "result": {
+      "job_id": "c8b7779a-0276-450c-9252-7531c621f167",
+      "status": "aborted",
+      "current_stage": "repair_analysis",
+      "iteration_count": 9,
+      "stop_reason": "contract_regeneration_limit_exhausted"
+    }
+  },
+  {
+    "task": "custom_2_boolean",
+    "result": {
+      "job_id": "20077fee-b14d-4d34-9c2a-d2da20ee233c",
+      "status": "completed",
+      "current_stage": "completed",
+      "iteration_count": 0,
+      "stop_reason": "pipeline_completed"
+    }
+  },
+  {
+    "task": "custom_4_uppercase",
+    "result": {
+      "job_id": "6502f29f-437d-49d3-9676-ca8cffd9edd6",
+      "status": "aborted",
+      "current_stage": "repair_analysis",
+      "iteration_count": 9,
+      "stop_reason": "contract_regeneration_limit_exhausted"
+    }
+  }
+]

@@ -111,7 +111,7 @@
         <label class="sb-check">
           <input type="checkbox" id="chkSplitOutput" onchange="applySplitOutput()">
           <span class="sb-checkmark"></span>
-          <span class="sb-check-label">Вывод и Deep Think отдельно</span>
+          <span class="sb-check-label">Вывод и Действия агента отдельно</span>
         </label>
 <!--        <label class="sb-check">-->
 <!--          <input type="checkbox" id="chkSplitChat" onchange="applySplitChat()">-->
@@ -208,13 +208,13 @@
         <div id="outputTabs" style="display:flex;flex-direction:column;height:100%">
           <div class="pbar">
             <div class="ptab active" id="tabOutput" onclick="switchOutputTab('output')">Вывод</div>
-            <div class="ptab" id="tabDeep" onclick="switchOutputTab('deep')">Deep Think</div>
+            <div class="ptab" id="tabDeep" onclick="switchOutputTab('deep')">Действия агента</div>
           </div>
           <div id="outputPane" style="display:flex;flex-direction:column;flex:1;min-height:0">
             <div class="output-area" id="outputContent"><span class="out-dim">-- нажми Запустить</span></div>
           </div>
           <div id="deepPane" style="display:none;flex-direction:column;flex:1;min-height:0">
-            <div class="output-area"><span class="out-dim">-- результаты анализа появятся здесь</span></div>
+            <div class="output-area"><span class="out-dim">-- действия агента будут отображаться здесь...</span></div>
           </div>
         </div>
         <!-- SPLIT MODE -->
@@ -225,7 +225,7 @@
               <div class="output-area" id="outputContent2"><span class="out-dim">-- нажми Запустить</span></div>
             </div>
             <div class="split-half">
-              <div class="pbar"><span class="ptab-plain">Deep Think</span></div>
+              <div class="pbar"><span class="ptab-plain">Действия агента</span></div>
               <div class="output-area"><span class="out-dim">-- анализ кода появится здесь</span></div>
             </div>
           </div>
