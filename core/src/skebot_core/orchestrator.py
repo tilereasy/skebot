@@ -299,7 +299,7 @@ class PipelineOrchestrator:
             # Guard: if reviewer has produced the same rejection N times in a row,
             # it is likely hallucinating a requirement the contract builder cannot satisfy.
             # Force-approve to break the infinite loop.
-            if self._count_identical_review_rejections(job_id, review) >= 1:
+            if self._count_identical_review_rejections(job_id, review) >= 2:
                 logger.warning(
                     "contract_review_loop_guard job_id=%s: same rejection repeated — force-approving",
                     job_id,

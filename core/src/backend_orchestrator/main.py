@@ -1,6 +1,6 @@
 from uuid import UUID
 from .chat_router import router as chat_router
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt
 from lua_pipeline.router import router as lua_router
 from skebot_core.app_factory import create_app
@@ -41,6 +41,18 @@ class GenerateResponse(PipelineRunResponse):
 
     code: str | None = None
     suggestions: list[str] = Field(default_factory=list)
+
+
+class AddCommentsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+
+    code: str = Field(min_length=1)
+
+
+class AddCommentsResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+
+    code: str
 
 
 app = create_app("backend-orchestrator")
@@ -187,11 +199,19 @@ async def list_clarifications(job_id: str) -> list[dict]:
     return [item.model_dump(mode="json") for item in requests]
 
 
+def _resume_pipeline_background(job_id: str) -> None:
+    try:
+        app.state.orchestrator.resume_job(job_id)
+    except Exception as e:
+        print(f"Pipeline resume error for job {job_id}: {e}")
+
+
 @app.post("/jobs/{job_id}/clarifications/{clarification_id}/answers")
 async def answer_clarification(
     job_id: str,
     clarification_id: str,
     submission: ClarificationAnswerSubmission,
+    background_tasks: BackgroundTasks,
 ) -> dict:
     try:
         task = _get_latest_task_envelope(job_id)
@@ -203,6 +223,8 @@ async def answer_clarification(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    background_tasks.add_task(_resume_pipeline_background, job_id)
 
     job = app.state.artifact_store.get_job(job_id)
     return {
@@ -221,14 +243,39 @@ async def get_categories():
 async def get_category(category: str):
     from pathlib import Path
     snippets_dir = Path("/app/src/lua_library/snippets") / category
-    
+
     if not snippets_dir.exists():
         return []
-    
+
     items = []
     for lua_file in snippets_dir.glob("*.lua"):
         name = lua_file.stem
         code = lua_file.read_text(encoding='utf-8')
         items.append({"name": name, "code": code})
-    
+
     return items
+
+
+@app.post("/add-comments", response_model=AddCommentsResponse, tags=["utilities"], summary="Add comments to Lua code via Ollama")
+async def add_comments(request: AddCommentsRequest) -> AddCommentsResponse:
+    from skebot_core.llm_adapter import GenerationSettings
+
+    prompt = f"""Add detailed comments to the following Lua code. Explain what each function and key lines do. Preserve the code completely, only add comments.
+
+```lua
+{request.code}
+```
+
+Return the commented code wrapped in a Lua code block."""
+
+    settings = GenerationSettings(
+        prompt_template_id="add_comments",
+        temperature=0.0,
+        num_predict=2048,
+    )
+
+    try:
+        commented_code = app.state.llm_adapter.generate_code(prompt, settings)
+        return AddCommentsResponse(code=commented_code)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"LLM generation failed: {exc}") from exc

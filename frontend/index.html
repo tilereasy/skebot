@@ -21,10 +21,10 @@
   <button id="stopBtn" class="stop-btn" style="display:none" onclick="if(window.abortCtrl)window.abortCtrl.abort()">■ стоп</button>
   <!-- LO-FI PLAYER inline in topbar -->
   <div class="tb-lofi" id="tbLofi">
-    <div class="tb-lofi-cover">♪</div>
+    <div class="tb-lofi-cover">☕</div>
     <div class="tb-lofi-info">
-      <div class="tb-lofi-title">Lo-Fi Chill Beats</div>
-      <div class="tb-lofi-sub">Ambient · 128 BPM</div>
+      <div class="tb-lofi-title">LOFI RADIO</div>
+      <div class="tb-lofi-sub">выберите станцию</div>
     </div>
     <input type="range" class="tb-lofi-vol" id="lofiVol" min="0" max="100" value="40" title="Громкость">
     <button class="tb-lofi-ctrl" onclick="lofiPrev()">◀</button>
@@ -155,7 +155,7 @@
               <svg viewBox="0 0 10 10" fill="currentColor"><polygon points="1,0 10,5 1,10"/></svg>
               Запустить
             </button>
-            <button class="gen-btn" onclick="generateMd()">Сгенерировать .MD</button>
+            <button class="gen-btn" id="commentBtn" onclick="addComments()">Добавить комментарии</button>
             <button class="icon-btn" title="Копировать" onclick="copyCode()">
               <img src="./icons/copy.png" width="28" height="28" style="display:block;opacity:.7">
             </button>
@@ -188,7 +188,7 @@
               <div class="pbar">
                 <span class="ptab-plain">JSON-вывод</span>
                 <div class="pbar-spacer"></div>
-                <button class="gen-btn" onclick="generateMd()">Сгенерировать .MD</button>
+                <button class="gen-btn" id="commentBtn" onclick="addComments()">Добавить комментарии</button>
                 <button class="icon-btn" title="Копировать JSON" onclick="copyJson()">
                   <img src="./icons/copy.png" width="28" height="28" style="display:block;opacity:.7">
                 </button>

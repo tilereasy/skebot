@@ -257,7 +257,7 @@ class ContractBuilderConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     prompt_template_id: str = "contract-builder.v1"
-    default_temperature: float = 0.0
+    default_temperature: float = 0.2
     default_json_retries: int = 2
     artifact_type: str = "contract"
 

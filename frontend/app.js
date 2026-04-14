@@ -251,118 +251,203 @@ function copyJson(){
   b.textContent='скопировано';b.classList.add('ok');
   setTimeout(()=>{b.textContent='Копировать';b.classList.remove('ok');},1500);
 }
-function generateMd(){
-  const md='```lua\n'+getCode()+'\n```';
-  navigator.clipboard.writeText(md).catch(()=>{});
+async function addComments(){
+  const code = getCode();
+  if(!code){
+    setOutput('<span class="out-err">✕ Нет кода для обработки</span>');
+    return;
+  }
+
+  const btn = document.getElementById('commentBtn') || document.getElementById('commentBtn2');
+  const originalText = btn ? btn.textContent : '';
+  if(btn){
+    btn.textContent = '...';
+    btn.disabled = true;
+  }
+
+  setOutput('<span class="out-dim">▶ Отправка к бэкенду...</span>');
+
+  try{
+    const res = await fetch(`${API_BASE}/add-comments`,{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({code:code})
+    });
+
+    if(!res.ok){
+      const errData = await res.json().catch(()=>({}));
+      throw new Error(errData.detail || 'HTTP '+res.status);
+    }
+    const data = await res.json();
+
+    // Update both editors with commented code
+    const commentedCode = data.code || '';
+    document.getElementById('editorTextarea').value = commentedCode;
+    document.getElementById('editorTextarea2').value = commentedCode;
+
+    setOutput('<span class="out-ok">✓ Комментарии добавлены</span>');
+  }catch(e){
+    setOutput(`<span class="out-err">✕ Ошибка: ${esc(e.message)}</span>`);
+    console.error('Add comments error:', e);
+  }finally{
+    if(btn){
+      btn.textContent = originalText;
+      btn.disabled = false;
+    }
+  }
 }
 
-/* ══ LO-FI PLAYER ══ */
-const TRACKS = [
+/* ══ LO-FI RADIO ══ */
+// Радиостанции с проверенными потоками
+const LOFI_STATIONS = [
   {
-    title: 'Lofi Study Beat',
-    sub: 'Lo-Fi · Focus',
-    url: 'https://cdn.pixabay.com/download/audio/2022/05/27/audio_1808fbf07a.mp3'
+    name: 'Lofi Girl',
+    sub: 'Live Radio',
+    url: 'https://play.streamafrica.net/lofiradio',
+    cover: '☕'
   },
   {
-    title: 'Chill Hip Hop',
-    sub: 'Lo-Fi · Relax',
-    url: 'https://cdn.pixabay.com/download/audio/2022/03/15/audio_8cb749d92c.mp3'
+    name: 'Chill Radio',
+    sub: '24/7 Stream',
+    url: 'https://stream-150.zeno.fm/77zm5cm5fsbtv?zt=',
+    cover: '🎧'
   },
   {
-    title: 'Late Night Vibes',
-    sub: 'Lo-Fi · Ambient',
-    url: 'https://cdn.pixabay.com/download/audio/2021/11/13/audio_cb3530fcb7.mp3'
+    name: 'Slowed Radio',
+    sub: 'Lofi Radio',
+    url: 'https://slowed.reality.com/audio/stream.mp3',
+    cover: '🌙'
   },
+  {
+    name: 'Relax FM',
+    sub: 'Chill Music',
+    url: 'https://stream.relaxfm.ru/chill-256.mp3',
+    cover: '♪'
+  }
 ];
 
 let lofiAudio = null;
 let lofiPlaying = false;
-let lofiTrackIdx = 0;
+let lofiStationIdx = 0;
 let lofiErrorCount = 0;
+let lofiSwitching = false;
 
 function lofiInit() {
-  if (!lofiAudio) {
-    lofiAudio = new Audio();
-    lofiAudio.loop = false;
-    lofiAudio.volume = (document.getElementById('lofiVol').value || 40) / 100;
-    lofiAudio.addEventListener('ended', () => {
-      lofiErrorCount = 0;
-      lofiTrackIdx = (lofiTrackIdx + 1) % TRACKS.length;
-      lofiLoadTrack();
-      lofiAudio.play().catch(()=>{});
-    });
-    lofiAudio.addEventListener('error', () => {
-      lofiErrorCount++;
-      /* stop cycling if all tracks fail */
-      if (lofiErrorCount >= TRACKS.length) {
-        lofiPlaying = false;
-        updateLofiBtn();
-        const sub = document.querySelector('.tb-lofi-sub');
-        if (sub) sub.textContent = 'ошибка загрузки';
-        return;
-      }
-      lofiTrackIdx = (lofiTrackIdx + 1) % TRACKS.length;
-      lofiLoadTrack();
-      if (lofiPlaying) lofiAudio.play().catch(()=>{});
-    });
-  }
+  if (lofiAudio) return;
+
+  lofiAudio = new Audio();
+  lofiAudio.volume = (document.getElementById('lofiVol').value || 40) / 100;
+
+  lofiAudio.addEventListener('canplay', () => {
+    lofiSwitching = false;
+    if (lofiPlaying) {
+      lofiAudio.play().catch(() => {});
+    }
+  });
+
+  lofiAudio.addEventListener('playing', () => {
+    lofiPlaying = true;
+    lofiSwitching = false;
+    lofiUpdateUI();
+  });
+
+  lofiAudio.addEventListener('pause', () => {
+    lofiPlaying = false;
+    updateLofiBtn();
+  });
+
+  lofiAudio.addEventListener('error', (e) => {
+    console.warn('Radio stream error:', e.target.error);
+    if (lofiSwitching) return;
+    lofiErrorCount++;
+    if (lofiErrorCount >= LOFI_STATIONS.length) {
+      const sub = document.querySelector('.tb-lofi-sub');
+      if (sub) sub.textContent = 'все станции недоступны';
+      lofiSwitching = false;
+      return;
+    }
+    setTimeout(() => {
+      lofiStationIdx = (lofiStationIdx + 1) % LOFI_STATIONS.length;
+      lofiLoadCurrentStation();
+    }, 800);
+  });
 }
 
-function lofiLoadTrack() {
-  const t = TRACKS[lofiTrackIdx];
-  lofiAudio.src = t.url;
+function lofiLoadCurrentStation() {
+  if (!lofiAudio || lofiSwitching) return;
+  lofiSwitching = true;
+  const station = LOFI_STATIONS[lofiStationIdx];
+  lofiAudio.src = station.url;
+  lofiUpdateUI();
   lofiAudio.load();
+}
+
+function lofiUpdateUI() {
+  const station = LOFI_STATIONS[lofiStationIdx];
   const titleEl = document.querySelector('.tb-lofi-title');
   const subEl = document.querySelector('.tb-lofi-sub');
-  if (titleEl) titleEl.textContent = t.title.toUpperCase();
-  if (subEl) subEl.textContent = t.sub;
+  const coverEl = document.querySelector('.tb-lofi-cover');
+  if (titleEl) titleEl.textContent = station.name.toUpperCase();
+  if (subEl) subEl.textContent = station.sub + ' · ' + (lofiStationIdx + 1) + '/' + LOFI_STATIONS.length;
+  if (coverEl) coverEl.textContent = station.cover;
+  updateLofiBtn();
 }
 
 function toggleLofi() {
   const on = document.getElementById('chkLofi').checked;
-  document.getElementById('tbLofi').classList.toggle('visible', on);
+  const tbLofi = document.getElementById('tbLofi');
+  if (tbLofi) tbLofi.classList.toggle('visible', on);
+
   if (on) {
+    lofiErrorCount = 0;
+    lofiSwitching = false;
     lofiInit();
-    lofiLoadTrack();
-    lofiAudio.play().then(() => {
-      lofiPlaying = true;
-      updateLofiBtn();
-    }).catch(() => {
-      /* autoplay blocked — user clicks play manually */
-    });
+    lofiLoadCurrentStation();
   } else {
-    if (lofiAudio) { lofiAudio.pause(); lofiAudio.src = ''; lofiPlaying = false; updateLofiBtn(); }
+    lofiStop();
   }
 }
 
-function lofiToggle() {
-  lofiInit();
-  if (lofiPlaying) {
+function lofiStop() {
+  if (lofiAudio) {
     lofiAudio.pause();
+    lofiAudio.src = '';
     lofiPlaying = false;
-  } else {
-    if (!lofiAudio.src) lofiLoadTrack();
-    lofiErrorCount = 0;
-    lofiAudio.play().catch(()=>{});
-    lofiPlaying = true;
   }
   updateLofiBtn();
 }
 
+function lofiToggle() {
+  if (!lofiAudio) {
+    lofiInit();
+    lofiLoadCurrentStation();
+    return;
+  }
+
+  if (lofiPlaying) {
+    lofiAudio.pause();
+  } else {
+    lofiErrorCount = 0;
+    if (!lofiAudio.src) {
+      lofiLoadCurrentStation();
+    } else {
+      lofiAudio.play().catch(() => {});
+    }
+  }
+}
+
 function lofiPrev() {
-  lofiInit();
+  if (!lofiAudio || lofiSwitching) return;
   lofiErrorCount = 0;
-  lofiTrackIdx = (lofiTrackIdx - 1 + TRACKS.length) % TRACKS.length;
-  lofiLoadTrack();
-  if (lofiPlaying) lofiAudio.play().catch(()=>{});
+  lofiStationIdx = (lofiStationIdx - 1 + LOFI_STATIONS.length) % LOFI_STATIONS.length;
+  lofiLoadCurrentStation();
 }
 
 function lofiNext() {
-  lofiInit();
+  if (!lofiAudio || lofiSwitching) return;
   lofiErrorCount = 0;
-  lofiTrackIdx = (lofiTrackIdx + 1) % TRACKS.length;
-  lofiLoadTrack();
-  if (lofiPlaying) lofiAudio.play().catch(()=>{});
+  lofiStationIdx = (lofiStationIdx + 1) % LOFI_STATIONS.length;
+  lofiLoadCurrentStation();
 }
 
 function setVol(v) {
@@ -440,9 +525,36 @@ function updateJsonOutput(code){
 // Обновить Lua поле с кодом без обертки
 function updateLuaOutput(code){
   if(!code)return;
-  // Устанавливаем код в оба редактора
   document.getElementById('editorTextarea').value=code;
   document.getElementById('editorTextarea2').value=code;
+}
+
+// Применить код из пайплайна: JSON-поле = binding JSON с lua{} обёрткой, Lua-поле = чистое тело скрипта
+function applyPipelineCode(rawCode){
+  if(!rawCode)return;
+  let luaBody=rawCode;
+  let parsedOk=false;
+  try{
+    const parsed=JSON.parse(rawCode);
+    if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed)){
+      // JSON-поле: показываем binding-JSON с lua{} обёртками как есть
+      setJsonOutput(`<span style="color:var(--text2)">${esc(JSON.stringify(parsed,null,2))}</span>`);
+      parsedOk=true;
+      // Lua-поле: берём первое значение и снимаем lua{...}lua
+      const vals=Object.values(parsed);
+      if(vals.length>0){
+        const v=String(vals[0]).trim();
+        luaBody=v.startsWith('lua{')&&v.endsWith('}lua')?v.slice(4,-4).trim():v;
+      }
+    }
+  }catch(e){}
+  if(!parsedOk){
+    // Если не JSON — fallback: wrap в lua{} для JSON-поля
+    const lb=luaBody.replace(/\n/g,'\\n').replace(/"/g,'\\"');
+    setJsonOutput(`<span style="color:var(--text2)">{</span><br>&nbsp;&nbsp;<span class="jk">"result"</span><span style="color:var(--text2)">: </span><span class="jl">"lua{${esc(lb)}}lua"</span><br><span style="color:var(--text2)">}</span>`);
+  }
+  document.getElementById('editorTextarea').value=luaBody;
+  document.getElementById('editorTextarea2').value=luaBody;
 }
 
 // Поллинг events для "Действия агента" через /jobs/{job_id}/history
@@ -521,18 +633,86 @@ async function fetchJobResult(jobId){
         }
       }
     }
+    const status=data.job?.status;
     // Определяем завершение по статусу job
-    const completed=data.job&&['completed','failed','stopped'].includes(data.job.status);
+    const completed=data.job&&['completed','failed','stopped','aborted'].includes(status);
+    // Если ждем уточнений — подгружаем вопросы
+    let clarifications=[];
+    if(status==='waiting_user_clarification'){
+      try{
+        const clarRes=await fetch(`${API_BASE}/jobs/${jobId}/clarifications`);
+        if(clarRes.ok) clarifications=await clarRes.json();
+      }catch(e){console.warn('Clarifications fetch error:',e);}
+    }
     return{
       job_id:jobId,
-      status:data.job?.status,
+      status:status,
       current_stage:data.job?.current_stage,
       code:code,
-      completed:completed
+      completed:completed,
+      waiting_clarification:status==='waiting_user_clarification',
+      clarifications:clarifications,
     };
   }catch(e){
     console.warn('Fetch result error:',e);
     return null;
+  }
+}
+
+// Показать UI с вопросами уточнения в чате
+function showClarificationUI(aiDiv,clarifications,jobId,containerId){
+  const pending=clarifications[clarifications.length-1];
+  if(!pending||!pending.questions||!pending.questions.length)return;
+  const qHtml=pending.questions.map((q,i)=>`
+    <div style="margin-bottom:10px">
+      <div style="color:var(--text);margin-bottom:4px;font-size:12px">${esc(q)}</div>
+      <input id="clar-inp-${i}" class="chat-input" style="width:100%;box-sizing:border-box;font-size:12px;margin:0" placeholder="Ваш ответ...">
+    </div>`).join('');
+  aiDiv.innerHTML=`<div style="color:var(--accent);font-weight:600;margin-bottom:10px">Нужны уточнения:</div>${qHtml}<button class="chat-send" style="margin-top:6px;width:100%;justify-content:center" onclick="submitClarification('${jobId}','${pending.clarification_id}',${pending.questions.length},'${containerId}')">Отправить</button>`;
+  aiDiv.removeAttribute('id');
+}
+
+// Отправить ответы на уточнения и возобновить пайплайн
+async function submitClarification(jobId,clarId,count,containerId){
+  const answers=[];
+  for(let i=0;i<count;i++){
+    const inp=document.getElementById('clar-inp-'+i);
+    answers.push(inp?inp.value.trim():'');
+  }
+  const processingDiv=appendMsg(containerId,'ai','<span class="out-dim">Отправляю ответы...</span>',true);
+  try{
+    const res=await fetch(`${API_BASE}/jobs/${jobId}/clarifications/${clarId}/answers`,{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({answers}),
+    });
+    if(!res.ok)throw new Error('HTTP '+res.status);
+    processingDiv.innerHTML='<span class="out-dim">Ответы отправлены, продолжаю...</span>';
+    window.activeJobId=jobId;
+    window.pollingInterval=setInterval(()=>pollJobEvents(jobId),1000);
+    const check=async()=>{
+      const result=await fetchJobResult(jobId);
+      if(result&&result.completed){
+        stopPolling();
+        if(result.code){
+          processingDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(result.status)}</span>`;
+          applyPipelineCode(result.code);
+        }else{
+          processingDiv.innerHTML=`<span style="color:#f87171">Завершено без кода</span><br><span class="out-dim">${esc(result.status)}</span>`;
+        }
+        processingDiv.removeAttribute('id');
+      }else if(result&&result.waiting_clarification&&result.clarifications.length>0){
+        stopPolling();
+        processingDiv.innerHTML='';
+        showClarificationUI(processingDiv,result.clarifications,jobId,containerId);
+      }else if(window.activeJobId===jobId){
+        setTimeout(check,2000);
+      }
+    };
+    setTimeout(check,2000);
+  }catch(e){
+    processingDiv.innerHTML=`<span style="color:#f87171">Ошибка отправки: ${esc(e.message)}</span>`;
+    processingDiv.removeAttribute('id');
   }
 }
 
@@ -584,8 +764,7 @@ async function sendMsg(){
       // Если код сразу есть в ответе - показываем сразу
       if(data.code){
         aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(data.status)}</span>`;
-        updateJsonOutput(data.code);
-        updateLuaOutput(data.code);
+        applyPipelineCode(data.code);
         aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;stop.style.display='none';
         return;
       }
@@ -612,13 +791,15 @@ async function sendMsg(){
           stopPolling();
           if(result.code){
             aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(result.status)}</span>`;
-            // Обновляем JSON поле (код в JSON обертке)
-            updateJsonOutput(result.code);
-            // Обновляем Lua поле (код без обертки)
-            updateLuaOutput(result.code);
+            applyPipelineCode(result.code);
           }else{
             aiDiv.innerHTML=`<span style="color:#f87171">Задача завершена без кода</span><br><span class="out-dim">${esc(result.stop_reason||result.status)}</span>`;
           }
+          aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;stop.style.display='none';
+        }else if(result&&result.waiting_clarification&&result.clarifications.length>0){
+          stopPolling();
+          showClarificationUI(aiDiv,result.clarifications,data.job_id,'chatMessages');
+          inp.disabled=false;inp.focus();window.abortCtrl=null;stop.style.display='none';
         }else if(window.activeJobId===data.job_id){
           // Продолжаем проверять
           setTimeout(checkCompletion,2000);
@@ -627,13 +808,14 @@ async function sendMsg(){
       setTimeout(checkCompletion,2000);
     }else{
       aiDiv.innerHTML=renderAi(data.content??data.message??JSON.stringify(data));
+      aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;stop.style.display='none';
     }
   }catch(e){
     stopPolling();
     if(e.name==='AbortError')aiDiv.innerHTML+='<br><span class="out-dim">-- остановлено</span>';
     else aiDiv.innerHTML=`<span style="color:#f87171">Ошибка: ${esc(e.message)}</span>`;
+    aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;stop.style.display='none';
   }
-  aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;stop.style.display='none';
 }
 
 async function sendMsg2(){
@@ -674,8 +856,7 @@ async function sendMsg2(){
       // Если код сразу есть в ответе - показываем сразу
       if(data.code){
         aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(data.status)}</span>`;
-        updateJsonOutput(data.code);
-        updateLuaOutput(data.code);
+        applyPipelineCode(data.code);
         aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;stop.style.display='none';
         return;
       }
@@ -702,13 +883,15 @@ async function sendMsg2(){
           stopPolling();
           if(result.code){
             aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(result.status)}</span>`;
-            // Обновляем JSON поле (код в JSON обертке)
-            updateJsonOutput(result.code);
-            // Обновляем Lua поле (код без обертки)
-            updateLuaOutput(result.code);
+            applyPipelineCode(result.code);
           }else{
             aiDiv.innerHTML=`<span style="color:#f87171">Задача завершена без кода</span><br><span class="out-dim">${esc(result.stop_reason||result.status)}</span>`;
           }
+          aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;
+        }else if(result&&result.waiting_clarification&&result.clarifications.length>0){
+          stopPolling();
+          showClarificationUI(aiDiv,result.clarifications,data.job_id,'chatMessages2');
+          inp.disabled=false;inp.focus();window.abortCtrl=null;
         }else if(window.activeJobId===data.job_id){
           // Продолжаем проверять
           setTimeout(checkCompletion,2000);
@@ -717,13 +900,14 @@ async function sendMsg2(){
       setTimeout(checkCompletion,2000);
     }else{
       aiDiv.innerHTML=renderAi(data.content??data.message??JSON.stringify(data));
+      aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;
     }
   }catch(e){
     stopPolling();
     if(e.name==='AbortError')aiDiv.innerHTML+='<br><span class="out-dim">-- остановлено</span>';
     else aiDiv.innerHTML=`<span style="color:#f87171">Ошибка: ${esc(e.message)}</span>`;
+    aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;
   }
-  aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;
 }
 
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&window.abortCtrl)window.abortCtrl.abort();});
@@ -748,9 +932,10 @@ window.applySplitChat=applySplitChat;
 window.runCode=runCode;
 window.copyCode=copyCode;
 window.copyJson=copyJson;
-window.generateMd=generateMd;
+window.addComments=addComments;
 window.sendMsg=sendMsg;
 window.sendMsg2=sendMsg2;
+window.submitClarification=submitClarification;
 window.toggleLofi=toggleLofi;
 window.lofiToggle=lofiToggle;
 window.lofiPrev=lofiPrev;

@@ -576,7 +576,8 @@ def build_coder_from_repair_brief_prompt(
 - исправляй только fix_targets и не нарушай do_not_change;
 - НИКОГДА не используй поля которых нет в данных (НЕ используй .active, .status и прочие выдуманные поля);
 - используй ТОЛЬКО те поля которые видны в sample data ниже;
-- если mode=lowcode_binding, code должен быть одной JSON-строкой с Lua-блоками внутри строк;
+- в поле `code` верни ТОЛЬКО чистый Lua-код (тело скрипта), БЕЗ обёртки lua{{...}}lua и БЕЗ JSON-объекта вокруг него;
+- НЕ пиши lua{{, }}lua, не пиши JSON с ключами — только сам Lua-код;
 - Lua runtime может использовать только `wf.vars`, `wf.initVariables`, `_utils` и стандартные Lua библиотеки.
 
 Тип задачи: {task_type}
@@ -594,7 +595,7 @@ Contract:
 retrieval_hints:
 {retrieval_json}
 
-original_code:
+original_code (чистый Lua без обёртки):
 {original_code}
 
 allowed_change_areas:

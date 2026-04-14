@@ -44,7 +44,7 @@ class CoderConfig(BaseModel):
 
     contract_prompt_template_id: str = "coder_from_contract.v1"
     repair_prompt_template_id: str = "coder_from_repair_brief.v1"
-    default_temperature: float = 0.0
+    default_temperature: float = 0.4
     default_json_retries: int = 2
     artifact_type: str = "code_candidate"
     edit_context_artifact_type: str = "code_edit_context"
@@ -104,6 +104,7 @@ class Coder:
                     prompt_template_id=self._config.contract_prompt_template_id,
                     temperature=self._config.default_temperature,
                     json_retries=self._config.default_json_retries,
+                    num_predict=512,
                 ),
             )
             if self._task_type(contract) == "code_extension" and self._contains_forbidden_runtime_context(draft.code):
@@ -175,7 +176,7 @@ class Coder:
             repair_brief=repair_brief,
             contract=contract,
             retrieval_hints=retrieval_hints,
-            original_code=edit_context.original_code,
+            original_code=self._extract_lua_body_for_repair_prompt(edit_context.original_code),
             allowed_change_areas=edit_context.allowed_change_areas,
             prior_execution_summaries=repair_brief.observed_failures,
         )
@@ -187,6 +188,7 @@ class Coder:
                     prompt_template_id=self._config.repair_prompt_template_id,
                     temperature=self._config.default_temperature,
                     json_retries=self._config.default_json_retries,
+                    num_predict=512,
                 ),
             )
             if contract is not None and self._task_type(contract) == "code_extension" and self._contains_forbidden_runtime_context(draft.code):
@@ -1373,6 +1375,26 @@ class Coder:
                 "statement_block",
             )
         return self._ensure_lua_wrapper(f"return {source_expression}", "return_expression")
+
+    def _extract_lua_body_for_repair_prompt(self, original_code: str) -> str:
+        """Strip lua{...}lua wrappers and JSON envelope before sending to repair LLM.
+
+        The repair model must only see the clean Lua body. After repair, _normalize_candidate
+        re-wraps the result via _normalize_code_payload / _ensure_lua_wrapper.
+        """
+        try:
+            payload = json.loads(original_code)
+        except json.JSONDecodeError:
+            return original_code
+        if not isinstance(payload, dict) or not payload:
+            return original_code
+        bodies: list[str] = []
+        for key, value in payload.items():
+            s = str(value).strip()
+            if s.startswith("lua{") and s.endswith("}lua"):
+                s = s[4:-4].strip()
+            bodies.append(f"-- binding key: {key}\n{s}")
+        return "\n\n".join(bodies) if bodies else original_code
 
     def _extract_expression_from_binding(self, binding: str) -> str | None:
         stripped = binding.strip()
