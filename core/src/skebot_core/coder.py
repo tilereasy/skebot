@@ -359,6 +359,14 @@ class Coder:
         stripped = value.strip()
         if stripped.startswith("lua{") and stripped.endswith("}lua"):
             return stripped
+        # Handle partial/malformed lua{ prefix — strip it before re-wrapping
+        if stripped.startswith("lua{"):
+            inner = stripped[4:]
+            if inner.endswith("}lua"):
+                inner = inner[:-4]
+            elif inner.endswith("}"):
+                inner = inner[:-1]
+            stripped = inner.strip()
         inner = stripped
         effective_shape = "statement_block" if self._looks_like_statement_block(inner) else lua_shape
         if effective_shape == "return_expression":
