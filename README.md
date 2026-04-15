@@ -174,13 +174,141 @@ Skebot использует библиотеку сниппетов для по�
 
 ---
 
-## API & Управление Job
+## Документация API
 
-Pipeline работает асинхронно через Job ID.
+Backend Orchestrator предоставляет REST API для управления жизненным циклом генерации кода.
 
-- **Статус и история**: `GET /jobs/{id}/history` — возвращает все события, артефакты (контракт, код, результаты тестов).
-- **Возобновление**: `POST /jobs/{id}/resume` — если job был остановлен или требует ручного вмешательства.
-- **Быстрый режим**: Флаг `fast_mode: true` в запросе пропускает этапы сложного тестирования, ограничиваясь линтером.
+### 1. Генерация кода (Синхронная)
+
+#### `POST /generate`
+Основной эндпоинт для прямой генерации кода. Дожидается завершения работы всех агентов (или остановки на уточнение) и возвращает финальный результат.
+
+**Request Body (`TaskEnvelope`):**
+```json
+{
+  "user_prompt": "Из списка email в wf.vars.emails выбери только те, что в домене @example.com",
+  "mode": "lowcode_binding",
+  "language": "ru",
+  "context": {
+    "runtime_payload": {
+      "wf": {
+        "vars": {
+          "emails": ["a@test.ru", "b@example.com"]
+        }
+      }
+    }
+  },
+  "ui_settings": {
+    "fast_mode": true,
+    "auto_repair": true
+  }
+}
+```
+
+**Response (`CleanGenerateResponse`):**
+```json
+{
+  "code": "{\"result\":\"lua{ ... }lua\"}",
+  "suggestions": [
+    "Добавьте проверку на пустой список emails",
+    "Можно оптимизировать регулярное выражение"
+  ]
+}
+```
+
+---
+
+### 2. Быстрая генерация (Lite Pipeline)
+
+В дополнение к основному пайплайну доступен облегченный эндпоинт `/lua/generate`, который работает быстрее, но без создания тест-плана и формального контракта.
+
+#### `POST /lua/generate`
+- **Request**: `{"task": "Текст задачи", "skip_review": false, "max_fixes": 3}`
+- **Response**: `{"success": true, "code": "...", "fix_attempts": 0, ...}`
+- **Отличие**: Идеально подходит для простых преобразований данных, где не требуется высокая надежность и тестирование edge-cases.
+
+#### `POST /lua/validate`
+Проверка синтаксиса и статический анализ Lua-кода.
+- **Request**: `{"code": "..."}`
+- **Response**: `{"valid": true, "syntax_ok": true, "lint_ok": true, "errors": [], "warnings": []}`
+
+---
+
+### 3. Запуск фоновых задач (Background Jobs)
+
+Для длительных задач с поллингом статуса.
+
+#### `POST /api/chat`
+Упрощенный запуск через формат чат-сообщения.
+- **Request**: `{"message": "Текст задачи", "fast_mode": true}`
+- **Response**: `{"job_id": "uuid", "status": "pending", ...}`
+
+#### `POST /pipeline/run`
+Запуск полной задачи с передачей `TaskEnvelope`.
+- **Request**: `TaskEnvelope`
+- **Response**: `PipelineRunResponse` (содержит `job_id`).
+
+---
+
+### 3. Управление и Мониторинг Job
+
+#### `GET /jobs/{job_id}/history`
+Возвращает полную историю событий (Agent Events) и созданных артефактов (Контракт, Тест-план, Код).
+- **Поле `status`**: `pending`, `in_progress`, `completed`, `failed`, `waiting_user_clarification`.
+
+#### `POST /jobs/{job_id}/resume`
+Возобновляет выполнение задачи, если она была остановлена или находилась в режиме ожидания.
+
+---
+
+### 4. Уточнения (Clarifications)
+
+Если агент зашел в тупик или задача слишком размыта, он создает запрос на уточнение.
+
+#### `GET /jobs/{job_id}/clarifications`
+Список активных вопросов от агента.
+- **Response**: `[{"clarification_id": "...", "questions": ["..."], "blocking": true}]`
+
+#### `POST /jobs/{job_id}/clarifications/{cid}/answers`
+Отправка ответов пользователем.
+- **Request**: `{"answers": ["Мой ответ на первый вопрос"]}`
+- **Результат**: Задача автоматически переходит в `resume` и продолжает выполнение с учетом новых данных.
+
+---
+
+### 5. Библиотека Lua и Утилиты
+
+#### `GET /lua/library/categories`
+Список доступных категорий сниппетов (math, strings, tables и т.д.).
+
+#### `GET /lua/library/category/{category}`
+Список всех сниппетов в выбранной категории с их кодом.
+
+#### `POST /add-comments`
+Сервисный эндпоинт для автоматического комментирования кода через LLM.
+- **Request**: `{"code": "function hello() print(1) end"}`
+- **Response**: `{"code": "-- Эта функция выводит 1\nfunction hello() ..."}`
+
+---
+
+### Основные модели данных
+
+#### `TaskEnvelope`
+| Поле | Тип | Описание |
+|---|---|---|
+| `user_prompt` | `string` | Описание задачи на естественном языке |
+| `mode` | `enum` | `lowcode_binding` (JSON-обертка) или `plain_lua` |
+| `context` | `object` | Данные окружения (переменные `wf.vars`, существующий код) |
+| `ui_settings` | `object` | Флаги управления пайплайном (`fast_mode`, `auto_repair` и др.) |
+
+#### `WorkflowStage` (Этапы работы)
+1. `task_intake` — Анализ задачи.
+2. `contract_build` — Создание формального контракта.
+3. `code_generation` — Написание кода.
+4. `test_generation` — Создание тестов.
+5. `execution` — Запуск и проверка.
+6. `repair_analysis` — Анализ ошибок и исправление.
+7. `completed` — Успешное завершение.
 
 ---
 
