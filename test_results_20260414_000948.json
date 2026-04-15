@@ -1,9 +1,0 @@
-[
-  {
-    "task": "custom_5_filter_active",
-    "result": {
-      "error": "Server error '500 Internal Server Error' for url 'http://localhost:8000/jobs/run'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/500",
-      "task_id": "6035f98e-4e19-430b-bcb0-ceecfa6fb8ae"
-    }
-  }
-]
