@@ -53,10 +53,10 @@ class ExecutorConfig(BaseModel):
     workdir_root: str = "/app/data/executor-workdir"
     default_timeout_seconds: PositiveInt = 5
     default_memory_limit_mb: PositiveInt = 256
-    lua_binary: str = "lua5.5"
-    luac_binary: str = "luac5.5"
+    lua_binary: str = "lua"
+    luac_binary: str = "luac"
     luacheck_binary: str = "luacheck"
-    expected_lua_version_prefix: str = "Lua 5.5"
+    expected_lua_version_prefix: str = "Lua 5."
     keep_workdirs: bool = False
 
     @classmethod
@@ -86,7 +86,8 @@ class ExecuteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     code_candidate: CodeCandidate
-    test_suite: GeneratedTestSuite
+    test_suite: GeneratedTestSuite | None = None
+    lint_only: bool = False
     mode: ExecutionMode | None = None
     job_id: UUID | None = None
     timeout_seconds: PositiveInt | None = None
@@ -130,10 +131,38 @@ class ExecutorService:
         started_at = time.perf_counter()
         workdir = self._create_workdir(request.job_id, execution_id)
         keep_workdir = request.keep_workdir or self._config.keep_workdirs
+        resolved_mode = request.mode or self._mode_from_candidate(request.code_candidate)
+
+        if request.lint_only:
+            try:
+                prepared = self._prepare_candidate(request.code_candidate, resolved_mode, workdir)
+                preflight = self._run_preflight(prepared, workdir)
+                result = self._build_lint_result(
+                    execution_id=execution_id,
+                    code_candidate=request.code_candidate,
+                    preflight=preflight,
+                    duration_ms=int((time.perf_counter() - started_at) * 1000),
+                )
+            except ExecutionPreparationError as exc:
+                result = self._build_lint_preparation_failure(
+                    execution_id=execution_id,
+                    code_candidate=request.code_candidate,
+                    message=str(exc),
+                    duration_ms=int((time.perf_counter() - started_at) * 1000),
+                )
+            finally:
+                if not keep_workdir:
+                    shutil.rmtree(workdir, ignore_errors=True)
+            self._persist_result(request.job_id, result)
+            logger.info(
+                "executor_lint_finished execution_id=%s job_id=%s status=%s",
+                execution_id, request.job_id, result.status.value,
+            )
+            return result
+
         case_ids = self._extract_case_ids(request.test_suite)
         timeout_seconds = int(request.timeout_seconds or self._config.default_timeout_seconds)
         memory_limit_mb = int(request.memory_limit_mb or self._config.default_memory_limit_mb)
-        resolved_mode = request.mode or self._mode_from_candidate(request.code_candidate)
 
         stdout = ""
         stderr = ""
@@ -256,17 +285,21 @@ class ExecutorService:
         if mode != ExecutionMode.LOWCODE_BINDING:
             raise ExecutionPreparationError(f"Unsupported execution mode: {mode}")
 
-        candidate_path = workdir / "candidate.json"
-        candidate_path.write_text(code_candidate.code, encoding="utf-8")
-
         try:
             payload = json.loads(code_candidate.code)
-        except json.JSONDecodeError as exc:
-            raise ExecutionPreparationError(f"lowcode_binding payload is not valid JSON: {exc}") from exc
+            if not isinstance(payload, dict):
+                raise ValueError("JSON payload must be an object")
+        except (json.JSONDecodeError, ValueError):
+            # Fallback for normalized code: wrap it back into JSON for the harness
+            if not code_candidate.interface_summary.output_binding_keys:
+                raise ExecutionPreparationError("lowcode_binding candidate missing output_binding_keys")
+            key = code_candidate.interface_summary.output_binding_keys[0]
+            # We don't need to add lua{...}lua here because we'll add it to the payload
+            # so that the next loop can strip it, OR we just handle it directly below.
+            payload = {key: code_candidate.code}
 
-        if not isinstance(payload, dict) or not payload:
-            raise ExecutionPreparationError("lowcode_binding payload must be a non-empty JSON object")
-
+        # Materialize candidate.json for the harness (it expects the wrapped format)
+        materialized_payload = {}
         bindings_dir = workdir / "bindings"
         bindings_dir.mkdir(parents=True, exist_ok=True)
         syntax_targets: list[tuple[str, Path]] = []
@@ -274,19 +307,30 @@ class ExecutorService:
         for binding_key, binding_value in payload.items():
             if not isinstance(binding_value, str):
                 raise ExecutionPreparationError(
-                    f"lowcode binding {binding_key!r} must be a string with lua{{...}}lua wrapper"
+                    f"lowcode binding {binding_key!r} must be a string"
                 )
-            match = LOWCODE_BLOCK_RE.match(binding_value)
-            if match is None:
-                raise ExecutionPreparationError(
-                    f"lowcode binding {binding_key!r} must use lua{{...}}lua wrapper"
-                )
+            
+            match = LOWCODE_BLOCK_RE.match(binding_value.strip())
+            if match:
+                code_body = match.group(1)
+                wrapped_value = binding_value
+            else:
+                code_body = binding_value.strip()
+                wrapped_value = f"lua{{{code_body}}}lua"
+            
+            materialized_payload[binding_key] = wrapped_value
             binding_path = bindings_dir / f"{self._slugify(binding_key)}.lua"
-            binding_path.write_text(match.group(1), encoding="utf-8")
+            binding_path.write_text(code_body, encoding="utf-8")
             syntax_targets.append((str(binding_key), binding_path))
 
+        candidate_json_path = workdir / "candidate.json"
+        candidate_json_path.write_text(
+            json.dumps(materialized_payload, ensure_ascii=False), 
+            encoding="utf-8"
+        )
+
         return PreparedCandidate(
-            entry_argument=candidate_path.name,
+            entry_argument=candidate_json_path.name,
             syntax_targets=syntax_targets,
         )
 
@@ -340,6 +384,59 @@ class ExecutorService:
             returncode=combined_returncode,
             stdout="",
             stderr="\n".join(outputs).strip(),
+        )
+
+    def _build_lint_result(
+        self,
+        *,
+        execution_id: UUID,
+        code_candidate: CodeCandidate,
+        preflight: CommandOutcome,
+        duration_ms: int,
+    ) -> ExecutionResult:
+        lint_passed = preflight.returncode == 0
+        return ExecutionResult(
+            execution_id=execution_id,
+            code_candidate_id=code_candidate.code_candidate_id,
+            test_suite_id=uuid4(),
+            status=ExecutionStatus.PASSED if lint_passed else ExecutionStatus.FAILED,
+            tests_total=1,
+            tests_passed=1 if lint_passed else 0,
+            tests_failed=0 if lint_passed else 1,
+            runtime_errors=[] if lint_passed else [
+                RuntimeErrorEntry(
+                    case_id="lint",
+                    message=preflight.stderr or "luacheck/luac failed",
+                    stderr_excerpt=(preflight.stderr or "")[:500],
+                )
+            ],
+            failures=[],
+            stdout=preflight.stdout,
+            stderr=preflight.stderr,
+            duration_ms=duration_ms,
+        )
+
+    def _build_lint_preparation_failure(
+        self,
+        *,
+        execution_id: UUID,
+        code_candidate: CodeCandidate,
+        message: str,
+        duration_ms: int,
+    ) -> ExecutionResult:
+        return ExecutionResult(
+            execution_id=execution_id,
+            code_candidate_id=code_candidate.code_candidate_id,
+            test_suite_id=uuid4(),
+            status=ExecutionStatus.FAILED,
+            tests_total=1,
+            tests_passed=0,
+            tests_failed=1,
+            runtime_errors=[RuntimeErrorEntry(case_id="lint_prep", message=message, stderr_excerpt=message[:500])],
+            failures=[],
+            stdout="",
+            stderr=message,
+            duration_ms=duration_ms,
         )
 
     def _run_command(

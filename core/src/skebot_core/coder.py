@@ -44,7 +44,7 @@ class CoderConfig(BaseModel):
 
     contract_prompt_template_id: str = "coder_from_contract.v1"
     repair_prompt_template_id: str = "coder_from_repair_brief.v1"
-    default_temperature: float = 0.0
+    default_temperature: float = 0.4
     default_json_retries: int = 2
     artifact_type: str = "code_candidate"
     edit_context_artifact_type: str = "code_edit_context"
@@ -85,6 +85,7 @@ class Coder:
         retrieval_hints: list[str] | None = None,
         edit_context: CodeEditContext | None = None,
         job_id: UUID | str | None = None,
+        temperature: float | None = None,
     ) -> CodeCandidate:
         retrieval_hints = retrieval_hints or []
         if self._task_type(contract) == "code_extension" and edit_context is None:
@@ -102,8 +103,9 @@ class Coder:
                 CodeCandidateDraft,
                 GenerationSettings(
                     prompt_template_id=self._config.contract_prompt_template_id,
-                    temperature=self._config.default_temperature,
+                    temperature=temperature or self._config.default_temperature,
                     json_retries=self._config.default_json_retries,
+                    num_predict=1024,
                 ),
             )
             if self._task_type(contract) == "code_extension" and self._contains_forbidden_runtime_context(draft.code):
@@ -166,6 +168,7 @@ class Coder:
         retrieval_hints: list[str] | None = None,
         edit_context: CodeEditContext,
         job_id: UUID | str | None = None,
+        temperature: float | None = None,
     ) -> CodeCandidate:
         retrieval_hints = retrieval_hints or []
         if not edit_context.original_code.strip():
@@ -175,7 +178,7 @@ class Coder:
             repair_brief=repair_brief,
             contract=contract,
             retrieval_hints=retrieval_hints,
-            original_code=edit_context.original_code,
+            original_code=self._extract_lua_body_for_repair_prompt(edit_context.original_code),
             allowed_change_areas=edit_context.allowed_change_areas,
             prior_execution_summaries=repair_brief.observed_failures,
         )
@@ -185,8 +188,9 @@ class Coder:
                 CodeCandidateDraft,
                 GenerationSettings(
                     prompt_template_id=self._config.repair_prompt_template_id,
-                    temperature=self._config.default_temperature,
+                    temperature=temperature or self._config.default_temperature,
                     json_retries=self._config.default_json_retries,
+                    num_predict=1024,
                 ),
             )
             if contract is not None and self._task_type(contract) == "code_extension" and self._contains_forbidden_runtime_context(draft.code):
@@ -280,8 +284,19 @@ class Coder:
         job_id: UUID | str | None,
     ) -> CodeCandidate:
         payload_map = self._normalize_code_payload(code, target_output_keys, lua_shape)
-        output_keys = list(payload_map.keys())
         retrieval = self._dedupe([item for item in retrieval_refs if item.strip()] + retrieval_hints)
+        
+        # Normalize: if single binding, store only the Lua body (without JSON and without lua{...}lua)
+        if len(payload_map) == 1:
+            key = next(iter(payload_map))
+            normalized_code = payload_map[key]
+            if normalized_code.startswith("lua{") and normalized_code.endswith("}lua"):
+                normalized_code = normalized_code[4:-4].strip()
+            output_keys = [key]
+        else:
+            normalized_code = json.dumps(payload_map, ensure_ascii=False, separators=(",", ":"))
+            output_keys = list(payload_map.keys())
+
         resolved_output_keys = output_keys
         if interface_summary is not None:
             candidate_keys = list(interface_summary.output_binding_keys)
@@ -294,7 +309,7 @@ class Coder:
             version=self._resolve_candidate_version(job_id),
             mode=mode,
             interface_summary=InterfaceSummary(output_binding_keys=resolved_output_keys),
-            code=json.dumps(payload_map, ensure_ascii=False, separators=(",", ":")),
+            code=normalized_code,
             retrieval_refs=retrieval,
             created_from=created_from,
         )
@@ -355,14 +370,25 @@ class Coder:
         lua_shape: Literal["return_expression", "statement_block"],
     ) -> str:
         stripped = value.strip()
+        # Handle existing lua{...}lua wrappers by stripping them
         if stripped.startswith("lua{") and stripped.endswith("}lua"):
-            return stripped
-        inner = stripped
-        effective_shape = "statement_block" if self._looks_like_statement_block(inner) else lua_shape
+            inner = stripped[4:-4].strip()
+        elif stripped.startswith("lua{"):
+            inner = stripped[4:].strip()
+            if inner.endswith("}lua"):
+                inner = inner[:-4].strip()
+            elif inner.endswith("}"):
+                inner = inner[:-1].strip()
+        else:
+            inner = stripped
+
+        effective_shape = lua_shape
         if effective_shape == "return_expression":
             if not inner.startswith("return "):
                 inner = "return " + inner
-        return f"lua{{{inner}}}lua"
+        
+        # Return clean Lua body without any wrappers
+        return inner
 
     def _looks_like_statement_block(self, code: str) -> bool:
         stripped = code.strip()
@@ -844,13 +870,16 @@ class Coder:
 
     def _build_stateful_update_lua(self, contract: Contract) -> str:
         path = contract.inputs[0].path
-        return "\n".join(
-            [
-                f"local value = {path}",
-                "if type(value) ~= 'number' then return nil end",
-                "return value + 1",
-            ]
-        )
+        goal_lc = contract.goal.casefold()
+        if any(kw in goal_lc for kw in ("increment", "увелич", "plus", "plus one", "+ 1")):
+            return "\n".join(
+                [
+                    f"local value = {path}",
+                    "if type(value) ~= 'number' then return nil end",
+                    "return value + 1",
+                ]
+            )
+        return f"return {path}"
 
     def _build_aggregation_lua(self, contract: Contract) -> str:
         path = contract.inputs[0].path
@@ -1373,6 +1402,26 @@ class Coder:
                 "statement_block",
             )
         return self._ensure_lua_wrapper(f"return {source_expression}", "return_expression")
+
+    def _extract_lua_body_for_repair_prompt(self, original_code: str) -> str:
+        """Strip lua{...}lua wrappers and JSON envelope before sending to repair LLM.
+
+        The repair model must only see the clean Lua body. After repair, _normalize_candidate
+        re-wraps the result via _normalize_code_payload / _ensure_lua_wrapper.
+        """
+        try:
+            payload = json.loads(original_code)
+        except json.JSONDecodeError:
+            return original_code
+        if not isinstance(payload, dict) or not payload:
+            return original_code
+        bodies: list[str] = []
+        for key, value in payload.items():
+            s = str(value).strip()
+            if s.startswith("lua{") and s.endswith("}lua"):
+                s = s[4:-4].strip()
+            bodies.append(f"-- binding key: {key}\n{s}")
+        return "\n\n".join(bodies) if bodies else original_code
 
     def _extract_expression_from_binding(self, binding: str) -> str | None:
         stripped = binding.strip()

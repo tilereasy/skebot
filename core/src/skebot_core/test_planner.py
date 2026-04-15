@@ -79,6 +79,7 @@ class TestPlanner:
         *,
         regeneration_brief: RegenerationBrief | None = None,
         job_id: UUID | str | None = None,
+        temperature: float | None = None,
     ) -> TestPlan:
         previous_test_plan = self._previous_test_plan_from_brief(job_id, regeneration_brief)
         prompt = build_test_planner_prompt(
@@ -92,7 +93,7 @@ class TestPlanner:
                 TestPlanDraft,
                 GenerationSettings(
                     prompt_template_id=self._config.prompt_template_id,
-                    temperature=self._config.default_temperature,
+                    temperature=temperature or self._config.default_temperature,
                     json_retries=self._config.default_json_retries,
                 ),
             )
@@ -253,6 +254,12 @@ class TestPlanner:
 
         return result
 
+    _NULL_MISSING_TOKENS = ("nil", "null", "отсутствует", "missing", "отсутстви")
+
+    def _is_null_or_missing_case(self, *texts: str) -> bool:
+        combined = " ".join(texts).casefold()
+        return any(token in combined for token in self._NULL_MISSING_TOKENS)
+
     def _normalize_draft_case(
         self,
         contract: Contract,
@@ -263,6 +270,8 @@ class TestPlanner:
         title = (draft_case.title or "").strip()
         purpose = (draft_case.purpose or "").strip()
         if not title or not purpose or draft_case.kind is None:
+            return None
+        if self._is_null_or_missing_case(title, purpose):
             return None
 
         input_setup = copy.deepcopy(draft_case.input_setup) if draft_case.input_setup else copy.deepcopy(happy_setup)
@@ -324,6 +333,8 @@ class TestPlanner:
     ) -> list[TestPlanCase]:
         result = list(cases)
         for edge_case in contract.edge_cases:
+            if self._is_null_or_missing_case(edge_case):
+                continue
             if self._has_case_covering_edge_case(result, edge_case):
                 continue
             result.append(self._build_case_for_edge_case(contract, edge_case, happy_setup, task_type))
@@ -536,9 +547,9 @@ class TestPlanner:
 
         if input_item.path == "context.existing_code":
             existing_keys = [item.name for item in contract.outputs] or ["result"]
-            payload = {existing_keys[0]: "lua{return tonumber('5')}lua"}
-            for key in existing_keys[1:]:
-                payload[key] = "lua{return tonumber('5')}lua"
+            if len(existing_keys) == 1:
+                return "return tonumber('5')"
+            payload = {key: "return tonumber('5')" for key in existing_keys}
             return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         if type_name == "string":
             if task_type == "time_conversion":
@@ -712,14 +723,8 @@ class TestPlanner:
         if any(token in lowered for token in ("пустой массив", "empty array")):
             self._set_path(payload, input_item.path, [])
             return payload
-        if any(token in lowered for token in ("отсутствует", "missing")):
-            self._delete_path(payload, input_item.path)
-            return payload
         if any(token in lowered for token in ("не соответствует типу", "wrong type", "invalid")):
             self._set_path(payload, input_item.path, self._invalid_value_for_type(input_item.type))
-            return payload
-        if any(token in lowered for token in ("nil", "null")):
-            self._set_path(payload, input_item.path, None)
             return payload
         if input_item.type == "string":
             self._set_path(payload, input_item.path, "")
@@ -738,26 +743,6 @@ class TestPlanner:
                 "input_path": input_item.path,
                 "expected_input_type": input_item.type,
                 "output_key": contract.outputs[0].name,
-            }
-        if any(token in lowered for token in ("отсутствует", "missing")):
-            return {
-                "missing_path": input_item.path,
-                "output_key": contract.outputs[0].name,
-                "handling": "graceful_missing_input",
-            }
-        if any(token in lowered for token in ("пустой массив", "empty array", "nil", "null")):
-            if task_type in {"field_projection", "filtering", "structure_transformation"} and input_item.type.startswith("array<"):
-                return {
-                    "output_key": contract.outputs[0].name,
-                    "allowed": [[]],
-                    "task_type": task_type,
-                }
-            if task_type == "aggregation" and input_item.type.startswith("array<"):
-                return {"result": 0}
-            return {
-                "output_key": contract.outputs[0].name,
-                "allowed": [None],
-                "task_type": task_type,
             }
         return {
             "output_key": contract.outputs[0].name,

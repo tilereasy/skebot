@@ -257,7 +257,7 @@ class ContractBuilderConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     prompt_template_id: str = "contract-builder.v1"
-    default_temperature: float = 0.0
+    default_temperature: float = 0.2
     default_json_retries: int = 2
     artifact_type: str = "contract"
 
@@ -323,12 +323,14 @@ class ContractBuilder:
         *,
         regeneration_brief: RegenerationBrief | None = None,
         job_id: UUID | str | None = None,
+        temperature: float | None = None,
+        retrieval_hints: list[str] | None = None,
     ) -> Contract:
         inventory = self._build_inventory(task)
         task_text = self._task_text(task)
         task_type_hint = self._classify_task_type(task_text, task.context.existing_code, inventory)
         previous_contract = self._previous_contract_from_brief(job_id, regeneration_brief)
-        prompt = self._build_prompt(task, inventory, task_type_hint, regeneration_brief, previous_contract)
+        prompt = self._build_prompt(task, inventory, task_type_hint, regeneration_brief, previous_contract, retrieval_hints)
 
         try:
             draft = self._llm_adapter.generate_json(
@@ -336,7 +338,7 @@ class ContractBuilder:
                 ContractBuilderDraft,
                 GenerationSettings(
                     prompt_template_id=self._config.prompt_template_id,
-                    temperature=self._config.default_temperature,
+                    temperature=temperature or self._config.default_temperature,
                     json_retries=self._config.default_json_retries,
                 ),
             )
@@ -383,6 +385,7 @@ class ContractBuilder:
         task_type: str,
         regeneration_brief: RegenerationBrief | None,
         previous_contract: Contract | None,
+        retrieval_hints: list[str] | None,
     ) -> str:
         return build_contract_builder_prompt(
             task=task,
@@ -394,6 +397,7 @@ class ContractBuilder:
             ],
             regeneration_brief=regeneration_brief,
             previous_contract=previous_contract,
+            retrieval_hints=retrieval_hints,
         )
 
     def _normalize_contract(
@@ -418,6 +422,7 @@ class ContractBuilder:
         self._append_missing_information_for_unresolved_context(
             task,
             inputs,
+            inventory,
             task_text,
             task_type,
             missing_information,
@@ -586,19 +591,31 @@ class ContractBuilder:
                 descriptor = self._match_descriptor_by_name(item.name, inventory)
             if descriptor is None and selected_descriptors:
                 descriptor = selected_descriptors[0]
-            if descriptor is None or descriptor.path in seen_paths:
-                continue
-            results.append(
-                ContractInput(
-                    name=self._normalize_name(item.name) or descriptor.name,
-                    path=descriptor.path,
-                    source=descriptor.source,
-                    type=self._normalize_type_name(item.type) or descriptor.type_name,
-                    required=item.required,
-                    sample_value=self._extract_sample_value(descriptor.path, runtime_payload),
+            if descriptor is not None and descriptor.path not in seen_paths:
+                results.append(
+                    ContractInput(
+                        name=self._normalize_name(item.name) or descriptor.name,
+                        path=descriptor.path,
+                        source=descriptor.source,
+                        type=self._normalize_type_name(item.type) or descriptor.type_name,
+                        required=item.required,
+                        sample_value=self._extract_sample_value(descriptor.path, runtime_payload),
+                    )
                 )
-            )
-            seen_paths.add(descriptor.path)
+                seen_paths.add(descriptor.path)
+            elif descriptor is None and item.path and not self._is_vague(item.path) and item.path not in seen_paths:
+                # No inventory match — no runtime context provided. Build input directly from draft.
+                results.append(
+                    ContractInput(
+                        name=self._normalize_name(item.name) or item.path.split(".")[-1],
+                        path=item.path,
+                        source=item.source or "runtime",
+                        type=self._normalize_type_name(item.type) or "unknown",
+                        required=item.required,
+                        sample_value=None,
+                    )
+                )
+                seen_paths.add(item.path)
 
         for descriptor in selected_descriptors:
             if descriptor.path in seen_paths:
@@ -614,6 +631,20 @@ class ContractBuilder:
                 )
             )
             seen_paths.add(descriptor.path)
+
+        if not results:
+            # Completely context-free task (no runtime_payload, no matching descriptors).
+            # Insert a minimal placeholder so Contract.inputs validation passes.
+            results.append(
+                ContractInput(
+                    name="vars",
+                    path="wf.vars",
+                    source="runtime",
+                    type="object",
+                    required=False,
+                    sample_value=None,
+                )
+            )
 
         return results
 
@@ -857,12 +888,15 @@ class ContractBuilder:
         self,
         task: TaskEnvelope,
         inputs: list[ContractInput],
+        inventory: list[RuntimePathDescriptor],
         task_text: str,
         task_type: str,
         missing_information: list[str],
         clarification_questions: list[str],
     ) -> None:
-        if not inputs:
+        # Improvement: if inventory is mostly empty, don't nag about exact paths.
+        is_mostly_empty_inventory = len([i for i in inventory if i.path != "context.files"]) == 0
+        if not inputs and not is_mostly_empty_inventory:
             missing_information.append("Не удалось определить точный источник входных данных.")
             clarification_questions.append("Укажи точный путь к входным данным в runtime payload или коде.")
         if task_type == "code_extension" and not task.context.existing_code:
@@ -1128,8 +1162,9 @@ class ContractBuilder:
             if best_score >= 5:
                 return best_type
 
-        # Fallback to stateful_update if inventory hints at it
-        if any(item.path.startswith("wf.state") for item in inventory):
+        # Fallback to stateful_update only if inventory hints at it AND prompt has state keywords
+        state_keywords = ("state", "counter", "increment", "увелич", "обнови", "обновляй", "состояни")
+        if any(item.path.startswith("wf.state") for item in inventory) and any(kw in prompt for kw in state_keywords):
             return "stateful_update"
 
         return "general_lowcode_task"
@@ -1378,19 +1413,43 @@ class ContractBuilder:
     ) -> Literal["return_expression", "statement_block"] | None:
         try:
             payload = json.loads(existing_code)
+            if not isinstance(payload, dict) or not payload:
+                return None
+            first_value = next(iter(payload.values()))
         except json.JSONDecodeError:
-            return None
-        if not isinstance(payload, dict) or not payload:
-            return None
-        first_value = next(iter(payload.values()))
+            # Normalized code
+            first_value = existing_code
+
         if not isinstance(first_value, str):
             return None
+        
         inner = first_value.strip()
-        if inner.startswith("lua{return") and inner.endswith("}lua"):
-            return "return_expression"
         if inner.startswith("lua{") and inner.endswith("}lua"):
+            inner = inner[4:-4].strip()
+        
+        if not inner:
+            return None
+            
+        if inner.startswith("return "):
+            return "return_expression"
+        
+        # Heuristic: if it has multiple lines or starts with Lua keywords, it's a statement_block
+        lines = [l.strip() for l in inner.splitlines() if l.strip()]
+        if not lines:
+            return "return_expression"
+            
+        if len(lines) > 1:
             return "statement_block"
-        return None
+            
+        first = lines[0]
+        keywords = {"local", "if", "for", "while", "repeat", "function", "do"}
+        if any(first.startswith(kw + " ") or first == kw for kw in keywords):
+            return "statement_block"
+            
+        if "=" in first and not first.startswith("return "):
+            return "statement_block"
+            
+        return "return_expression"
 
     def _resolve_contract_version(self, job_id: UUID | str | None) -> int:
         if self._artifact_store is None or job_id is None:

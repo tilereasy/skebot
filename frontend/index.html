@@ -3,303 +3,316 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Lua Agent</title>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Unbounded:wght@400;500&display=swap" rel="stylesheet">
-<script src="https://unpkg.com/fengari-web@0.1.4/dist/fengari-web.js" onerror="document.addEventListener('DOMContentLoaded',function(){var o=document.getElementById('outputContent');if(o){o.innerHTML='<span style=color:#f87171>[network error] Не удалось загрузить fengari-web.js с unpkg.com<br>Проверь интернет-соединение и DevTools → Network</span>'}})"></script>
+<title>Lua Agent · v5.5</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Nunito:wght@400;500;600;700&display=swap" rel="stylesheet">
+<script src="https://unpkg.com/fengari-web@0.1.4/dist/fengari-web.js"></script>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<div class="sysbar">
-  <button class="icon-btn" id="settingsBtn" title="Настройки">
-    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
-      <circle cx="8" cy="8" r="2.5"/>
-      <path d="M8 1v2M8 13v2M1 8h2M13 8h2M3.05 3.05l1.41 1.41M11.54 11.54l1.41 1.41M3.05 12.95l1.41-1.41M11.54 4.46l1.41-1.41"/>
-    </svg>
+<!-- TOPBAR -->
+<div class="topbar">
+  <button class="tb-gear" id="settingsToggle" title="Настройки">
+    <img src="./icons/settings.png" width="25" height="25" style="display:block;opacity:.7" id="settingsIcon">
   </button>
-  <span class="sysbar-logo">Lua Agent</span>
-  <div class="sysbar-spacer"></div>
-  <span style="font-size:10px;color:var(--text3);font-family:var(--head);letter-spacing:.06em">LowCode · Lua 5.5</span>
-  <span id="luaStatus" style="font-size:10px;font-family:var(--head);letter-spacing:.06em;color:var(--text3)">· загрузка интерпретатора...</span>
-  <button id="stopBtn" onclick="if(abortController)abortController.abort()" title="Остановить генерацию (Esc)" style="display:none;font-size:10px;font-family:var(--head);letter-spacing:.06em;padding:3px 10px;border-radius:6px;border:1px solid rgba(248,113,113,.4);background:transparent;color:#f87171;cursor:pointer">
-    ■ стоп
-  </button>
+  <span class="tb-logo">Lua Agent</span>
+  <span class="tb-ver">· V.5.5</span>
+  <div class="tb-spacer"></div>
+  <span id="luaStatus" class="tb-status">загрузка интерпретатора...</span>
+  <button id="stopBtn" class="stop-btn" style="display:none" onclick="if(window.abortCtrl)window.abortCtrl.abort()">■ стоп</button>
+  <!-- LO-FI PLAYER inline in topbar -->
+  <div class="tb-lofi" id="tbLofi">
+    <div class="tb-lofi-cover">☕</div>
+    <div class="tb-lofi-info">
+      <div class="tb-lofi-title">LOFI RADIO</div>
+      <div class="tb-lofi-sub">выберите станцию</div>
+    </div>
+    <input type="range" class="tb-lofi-vol" id="lofiVol" min="0" max="100" value="40" title="Громкость">
+    <button class="tb-lofi-ctrl" onclick="lofiPrev()">◀</button>
+    <button class="tb-lofi-ctrl play" id="lofiPlay" onclick="lofiToggle()">▶</button>
+    <button class="tb-lofi-ctrl" onclick="lofiNext()">▶</button>
+  </div>
 </div>
 
-<div class="workspace" id="workspace">
+<div class="layout">
 
-  <!-- LEFT COL -->
-  <div class="left-col" id="leftCol">
-
-    <!-- CONTEXT PANEL -->
-    <div class="panel panel-ctx" id="ctxPanel">
-      <div class="panel-header">
-        <span class="panel-title">Контекст</span>
-        <span class="badge badge-ctx">wf.vars</span>
-        <div class="dots-btn" id="ctxDots" style="gap:3px">
-          <span></span><span></span><span></span>
-        </div>
-      </div>
-      <div class="panel-body">
-        <textarea class="ctx-editor" id="ctxEditor" spellcheck="false">{
-  "wf": {
-    "vars": {
-      "emails": [
-        "user1@example.com",
-        "user2@example.com",
-        "user3@example.com"
-      ]
-    }
-  }
-}</textarea>
-        <div class="ctx-hint">
-          <span>доступно:</span>
-          <span class="path-pill">wf.vars</span>
-          <span class="path-pill">wf.initVariables</span>
-          <div style="flex:1"></div>
-          <span style="font-size:10px;color:var(--text3)">агент читает контекст перед ответом</span>
-        </div>
-      </div>
+  <!-- SIDEBAR -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sb-header">
+      <span class="sb-title">Настройки</span>
+      <button class="sb-close" id="sidebarClose">✕</button>
     </div>
+    <div class="sb-body">
 
-    <div class="divider-h" id="divCtxEditor"></div>
-
-    <!-- EDITOR PANEL -->
-    <div class="panel panel-editor" id="editorPanel">
-      <div class="tab-bar">
-        <div class="tab active" id="tabLua" onclick="switchTab('lua')">Lua</div>
-        <div class="tab" id="tabJson" onclick="switchTab('json')">JSON-вывод</div>
-        <div class="tab-spacer"></div>
-        <span class="badge badge-lua" style="margin:6px 0">Lua 5.5</span>
-        <button class="run-btn" id="runBtn" onclick="runCode()" style="margin:0 8px">
-          <svg viewBox="0 0 10 10" fill="currentColor"><polygon points="1,0 10,5 1,10"/></svg>
-          Запустить
-        </button>
-        <div style="position:relative">
-          <button class="dots-btn" id="dotsBtn">
-            <span></span><span></span><span></span>
-          </button>
-          <div class="dropdown hidden" id="dropdown">
-            <div class="dd-item" onclick="runCode()">
-              <span class="dd-item-label">
-                <svg width="11" height="11" viewBox="0 0 12 12" fill="var(--accent)"><polygon points="2,1 11,6 2,11"/></svg>
-                <span>Запустить</span>
-              </span>
-            </div>
-            <div class="dd-item" onclick="toggleOutput()">
-              <span class="dd-item-label">
-                <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1" y="7" width="10" height="4" rx="1"/><line x1="1" y1="5" x2="11" y2="5"/></svg>
-                <span>Окно вывода</span>
-              </span>
-              <div class="toggle on" id="outputToggle"></div>
-            </div>
-            <div class="dd-item" onclick="toggleAutorun(event)">
-              <span class="dd-item-label">
-                <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M10 6A4 4 0 112 6"/><polyline points="10,3 10,6 7,6"/></svg>
-                <span>Автозапуск</span>
-              </span>
-              <div class="toggle" id="autorunToggle"></div>
-            </div>
-            <div class="dd-item" style="color:#f87171" onclick="clearEditor()">
-              <span class="dd-item-label" style="color:#f87171">
-                <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="#f87171" stroke-width="1.5"><line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/></svg>
-                <span style="color:#f87171">Очистить редактор</span>
-              </span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- LUA TAB CONTENT -->
-      <div class="panel-body" id="luaContent">
-        <textarea class="editor-textarea" id="editorTextarea" spellcheck="false">-- получить последний email из массива
-return wf.vars.emails[#wf.vars.emails]</textarea>
-      </div>
-
-      <!-- JSON TAB CONTENT -->
-      <div class="panel-body" id="jsonContent" style="display:none">
-        <div class="json-output" id="jsonOutput">
-          <span class="jk">"lastEmail"</span><span style="color:var(--text2)">: </span><span class="jl">"lua{return wf.vars.emails[#wf.vars.emails]}lua"</span>
-        </div>
-        <div class="json-copy-bar">
-          <span>готовая строка для LowCode</span>
-          <div style="flex:1"></div>
-          <button class="copy-btn" id="copyBtn" onclick="copyJson()">копировать</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="divider-h" id="divH"></div>
-
-    <!-- OUTPUT PANEL -->
-    <div class="panel panel-output" id="outputPanel">
-      <div class="panel-header">
-        <span class="panel-title">Вывод</span>
-        <span class="badge badge-ok" id="outputBadge">JSON</span>
-      </div>
-      <div class="panel-body">
-        <div class="output-content" id="outputContent">
-          <span class="out-dim">-- нажми ▶ Запустить</span>
-        </div>
-      </div>
-    </div>
-
-  </div>
-
-  <!-- V DIVIDER -->
-  <div class="divider-v" id="divV"></div>
-
-  <!-- RIGHT COL: chat -->
-  <div class="right-col" id="rightCol">
-    <div class="panel panel-chat">
-      <div class="panel-header">
-        <div class="chat-avatar">🤖</div>
-        <span class="panel-title">Чат</span>
-      </div>
-      <div class="panel-body">
-        <div class="chat-messages" id="chatMessages">
-          <div class="msg user">Из списка email получи последний</div>
-          <div class="msg ai">
-            Вижу в контексте <span style="font-family:var(--font);color:#60a5fa;font-size:11px">wf.vars.emails</span> — массив из 3 элементов. Используй оператор длины <span style="font-family:var(--font);color:#818cf8;font-size:11px">#</span>:
-            <div class="msg-code"><span style="color:#818cf8">return</span> wf.vars.emails[<span style="color:#f472b6">#</span>wf.vars.emails]</div>
-            <div class="msg-json-wrap">{"lastEmail":"lua{return wf.vars.emails[#wf.vars.emails]}lua"}</div>
-          </div>
-        </div>
-        <div class="chat-input-row">
-          <input class="chat-input" id="chatInput" placeholder="Спроси что-нибудь..." />
-          <button class="send-btn" onclick="sendMsg()">
-            <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8">
-              <path d="M12 7H2M8 3l4 4-4 4"/>
-            </svg>
-          </button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-</div>
-
-<!-- SETTINGS -->
-<div class="overlay hidden" id="overlay">
-  <div class="settings-modal">
-    <div class="modal-header">
-      <span class="modal-title">Настройки</span>
-      <button class="modal-close" id="closeSettings">✕</button>
-    </div>
-    <div class="modal-body">
-
-      <div class="settings-section">Тема</div>
-      <div class="theme-cards" id="themeCards">
+      <div class="sb-section">Тема</div>
+      <div class="theme-grid" id="themeGrid">
         <div class="theme-card active" data-theme="dark" onclick="setTheme('dark')">
-          <div class="tc-preview" style="background:#1a1d2e">
-            <div class="tc-block" style="background:#222537"></div>
-            <div class="tc-block" style="background:#2a2e45"></div>
-            <div class="tc-block" style="background:#5b6aee"></div>
-          </div>
-          <div class="tc-label" style="background:#1a1d2e">тёмная</div>
+          <div class="tc-bg" style="background:#181c2a"><div class="tc-s1" style="background:#252a3d"></div><div class="tc-s2" style="background:#2e3450"></div></div>
+          <div class="tc-name">Тёмная</div>
         </div>
         <div class="theme-card" data-theme="amoled" onclick="setTheme('amoled')">
-          <div class="tc-preview" style="background:#000">
-            <div class="tc-block" style="background:#0a0a0a"></div>
-            <div class="tc-block" style="background:#111"></div>
-            <div class="tc-block" style="background:#5b6aee"></div>
-          </div>
-          <div class="tc-label" style="background:#000;color:#555">amoled</div>
+          <div class="tc-bg" style="background:#000"><div class="tc-s1" style="background:#0a0a0a"></div><div class="tc-s2" style="background:#111"></div></div>
+          <div class="tc-name">Amoled</div>
         </div>
         <div class="theme-card" data-theme="light" onclick="setTheme('light')">
-          <div class="tc-preview" style="background:#f0f0f5">
-            <div class="tc-block" style="background:#fff"></div>
-            <div class="tc-block" style="background:#e8e8f0"></div>
-            <div class="tc-block" style="background:#5b6aee"></div>
-          </div>
-          <div class="tc-label" style="background:#f0f0f5;color:#888">светлая</div>
+          <div class="tc-bg" style="background:#eef0f5"><div class="tc-s1" style="background:#fff"></div><div class="tc-s2" style="background:#e0e2ea"></div></div>
+          <div class="tc-name">Светлая</div>
         </div>
         <div class="theme-card" data-theme="forest" onclick="setTheme('forest')">
-          <div class="tc-preview" style="background:#0d1a14">
-            <div class="tc-block" style="background:#122019"></div>
-            <div class="tc-block" style="background:#1a2e22"></div>
-            <div class="tc-block" style="background:#1d9e75"></div>
-          </div>
-          <div class="tc-label" style="background:#0d1a14;color:#2a5c3f">лес</div>
+          <div class="tc-bg" style="background:#0c1a12"><div class="tc-s1" style="background:#111f18"></div><div class="tc-s2" style="background:#1a2e22"></div></div>
+          <div class="tc-name">Лес</div>
+        </div>
+        <div class="theme-card" data-theme="rose" onclick="setTheme('rose')">
+          <div class="tc-bg" style="background:#1e1520"><div class="tc-s1" style="background:#261a28"></div><div class="tc-s2" style="background:#30203a"></div></div>
+          <div class="tc-name">Роза</div>
+        </div>
+        <div class="theme-card" data-theme="ocean" onclick="setTheme('ocean')">
+          <div class="tc-bg" style="background:#0d1b2a"><div class="tc-s1" style="background:#112236"></div><div class="tc-s2" style="background:#162c45"></div></div>
+          <div class="tc-name">Океан</div>
         </div>
       </div>
+      <div class="sb-divider"></div>
 
-      <div class="settings-section">Акцентный цвет</div>
+      <div class="sb-section">Акцентный цвет</div>
       <div class="accent-row" id="accentRow">
-        <div class="ac-swatch active" data-color="#5b6aee" style="background:#5b6aee" onclick="setAccent('#5b6aee',this)"></div>
-        <div class="ac-swatch" data-color="#1d9e75" style="background:#1d9e75" onclick="setAccent('#1d9e75',this)"></div>
-        <div class="ac-swatch" data-color="#d85a30" style="background:#d85a30" onclick="setAccent('#d85a30',this)"></div>
-        <div class="ac-swatch" data-color="#d4537e" style="background:#d4537e" onclick="setAccent('#d4537e',this)"></div>
-        <div class="ac-swatch" data-color="#ba7517" style="background:#ba7517" onclick="setAccent('#ba7517',this)"></div>
-        <div class="ac-swatch" data-color="#378add" style="background:#378add" onclick="setAccent('#378add',this)"></div>
-        <div class="ac-swatch" data-color="#9b59b6" style="background:#9b59b6" onclick="setAccent('#9b59b6',this)"></div>
-        <div class="ac-custom-wrap" title="Свой цвет">
-          <span class="ac-custom-icon">+</span>
-          <input type="color" id="accentCustom" value="#5b6aee" oninput="setAccent(this.value,null)">
-        </div>
+        <div class="ac active" data-color="#3b8dff" style="background:#3b8dff" onclick="setAccent('#3b8dff',this)"></div>
+        <div class="ac" data-color="#ef4444" style="background:#ef4444" onclick="setAccent('#ef4444',this)"></div>
+        <div class="ac" data-color="#f97316" style="background:#f97316" onclick="setAccent('#f97316',this)"></div>
+        <div class="ac" data-color="#eab308" style="background:#eab308" onclick="setAccent('#eab308',this)"></div>
+        <div class="ac" data-color="#10b981" style="background:#10b981" onclick="setAccent('#10b981',this)"></div>
+        <div class="ac" data-color="#a855f7" style="background:#a855f7" onclick="setAccent('#a855f7',this)"></div>
+        <div class="ac" data-color="#ec4899" style="background:#ec4899" onclick="setAccent('#ec4899',this)"></div>
+        <div class="ac-plus" title="Свой цвет">+<input type="color" id="acCustom" value="#3b8dff" oninput="setAccent(this.value,null)"></div>
       </div>
+      <div class="sb-divider"></div>
 
-      <div class="settings-section">Скругление панелей</div>
-      <div class="radius-section">
-        <div class="radius-row">
-          <input type="range" id="radiusSlider" min="0" max="20" value="14" step="1" style="flex:1;accent-color:var(--accent)" oninput="setRadius(this.value)">
-          <span class="radius-val" id="radiusVal">14px</span>
-        </div>
-        <div class="radius-previews" style="margin-top:8px">
-          <div class="rp-box" id="rpBox1"></div>
-          <div class="rp-box" id="rpBox2"></div>
-          <div class="rp-box" id="rpBox3"></div>
-        </div>
+      <div class="sb-section">Скругление панелей</div>
+      <div class="sb-slider-wrap">
+        <input type="range" class="sb-slider" id="radiusSlider" min="0" max="20" value="14" step="1" oninput="setRadius(this.value)">
       </div>
+      <div class="sb-divider"></div>
 
-      <div class="settings-section">Редактор</div>
-      <div class="settings-row">
-        <div class="settings-row-info">
-          <span class="settings-row-name">Размер шрифта</span>
-          <span class="settings-row-desc">Размер текста в редакторе и выводе</span>
-        </div>
-        <div class="sz-controls">
-          <button class="sz-btn" onclick="changeSize(-1)">−</button>
-          <span class="settings-val" id="sizeVal">12px</span>
-          <button class="sz-btn" onclick="changeSize(+1)">+</button>
-        </div>
-      </div>
+<!--      <div class="sb-section">Показать скрепыша</div>-->
+<!--      <div class="sb-check-group">-->
+<!--        <label class="sb-check">-->
+<!--          <input type="checkbox" id="chkClipper">-->
+<!--          <span class="sb-checkmark"></span>-->
+<!--          <span class="sb-check-label">Показать скрепыша</span>-->
+<!--        </label>-->
+<!--      </div>-->
+<!--      <div class="sb-divider"></div>-->
 
-      <div class="settings-section">LowCode</div>
-      <div class="settings-row">
-        <div class="settings-row-info">
-          <span class="settings-row-name">Ключ JSON по умолчанию</span>
-          <span class="settings-row-desc">Имя поля в JSON-обёртке</span>
-        </div>
-        <input id="jsonKeyInput" value="result" style="width:90px;background:var(--bg3);border:1px solid var(--border2);border-radius:5px;padding:3px 8px;font-size:11px;color:var(--text);font-family:var(--font);outline:none" oninput="saveSettings()">
+      <div class="sb-section">Панели</div>
+      <div class="sb-check-group">
+        <label class="sb-check">
+          <input type="checkbox" id="chkSplitEditor" onchange="applySplitEditor()">
+          <span class="sb-checkmark"></span>
+          <span class="sb-check-label">Lua и JSON отдельно</span>
+        </label>
+        <label class="sb-check">
+          <input type="checkbox" id="chkSplitOutput" onchange="applySplitOutput()">
+          <span class="sb-checkmark"></span>
+          <span class="sb-check-label">Вывод и Действия агента отдельно</span>
+        </label>
+<!--        <label class="sb-check">-->
+<!--          <input type="checkbox" id="chkSplitChat" onchange="applySplitChat()">-->
+<!--          <span class="sb-checkmark"></span>-->
+<!--          <span class="sb-check-label">Чат и контекст отдельно</span>-->
+<!--        </label>-->
       </div>
-      <div class="settings-row">
-        <div class="settings-row-info">
-          <span class="settings-row-name">Автокопирование JSON</span>
-          <span class="settings-row-desc">Копировать при переключении вкладки</span>
-        </div>
-        <div class="toggle" id="autoCopyToggle" onclick="this.classList.toggle('on');saveSettings()"></div>
-      </div>
+      <div class="sb-divider"></div>
 
-      <div class="settings-section">Персонаж</div>
-      <div class="settings-row">
-        <div class="settings-row-info">
-          <span class="settings-row-name">Показывать ассистента</span>
-          <span class="settings-row-desc">Анимированный персонаж в чате</span>
-        </div>
-        <div class="toggle on" onclick="this.classList.toggle('on');saveSettings()"></div>
+      <div class="sb-section">Lo-Fi Music</div>
+      <div class="sb-check-group">
+        <label class="sb-check">
+          <input type="checkbox" id="chkLofi" onchange="toggleLofi()">
+          <span class="sb-checkmark"></span>
+          <span class="sb-check-label">Плеер</span>
+        </label>
       </div>
-      <div class="settings-row">
-        <div class="settings-row-info">
-          <span class="settings-row-name">Фоновая музыка</span>
-          <span class="settings-row-desc">Lo-fi плейлист во время работы</span>
-        </div>
-        <div class="toggle" onclick="this.classList.toggle('on');saveSettings()"></div>
+      <div class="sb-vol-label">Громкость</div>
+      <div class="sb-slider-wrap">
+        <input type="range" class="sb-slider" id="volSlider" min="0" max="100" value="40" step="1" oninput="setVol(this.value)">
       </div>
 
     </div>
+  </aside>
+
+  <!-- MAIN -->
+  <div class="main">
+
+    <!-- LEFT PANELS -->
+    <div class="panels-left" id="panelsLeft">
+
+      <!-- EDITOR ZONE -->
+      <div id="editorZone" class="panel panel-editor">
+        <!-- TABS MODE (default) -->
+        <div id="editorTabs">
+          <div class="pbar">
+            <div class="ptab active" id="tabLua" onclick="switchEditorTab('lua')">Lua</div>
+            <div class="ptab" id="tabJson" onclick="switchEditorTab('json')">JSON-вывод</div>
+            <div class="pbar-spacer"></div>
+            <button class="run-btn" id="runBtn" onclick="runCode()">
+              <svg viewBox="0 0 10 10" fill="currentColor"><polygon points="1,0 10,5 1,10"/></svg>
+              Запустить
+            </button>
+            <button class="gen-btn" id="commentBtn" onclick="addComments()">Добавить комментарии</button>
+            <button class="icon-btn" title="Копировать" onclick="copyCode()">
+              <img src="./icons/copy.png" width="28" height="28" style="display:block;opacity:.7">
+            </button>
+          </div>
+          <div id="luaTabPane" style="display:flex;flex-direction:column;flex:1;min-height:0">
+            <textarea class="editor-area" id="editorTextarea" spellcheck="false" placeholder="-- напиши Lua-код здесь..."></textarea>
+          </div>
+          <div id="jsonTabPane" style="display:none;flex-direction:column;flex:1;min-height:0">
+            <div class="output-area" id="jsonArea" style="flex:1"><span class="out-dim">-- запусти код чтобы увидеть JSON-обёртку</span></div>
+          </div>
+        </div>
+        <!-- SPLIT MODE -->
+        <div id="editorSplit" style="display:none;flex:1;min-height:0">
+          <div class="split-row" style="border-radius:0;border:none;height:100%">
+            <div class="split-half">
+              <div class="pbar">
+                <span class="ptab-plain">Lua</span>
+                <div class="pbar-spacer"></div>
+                <button class="run-btn" id="runBtn2" onclick="runCode()">
+                  <svg viewBox="0 0 10 10" fill="currentColor"><polygon points="1,0 10,5 1,10"/></svg>
+                  Запустить
+                </button>
+                <button class="icon-btn" title="Копировать" onclick="copyCode()">
+                  <img src="./icons/copy.png" width="28" height="28" style="display:block;opacity:.7">
+                </button>
+              </div>
+              <textarea class="editor-area" id="editorTextarea2" spellcheck="false" placeholder="-- напиши Lua-код здесь..."></textarea>
+            </div>
+            <div class="split-half">
+              <div class="pbar">
+                <span class="ptab-plain">JSON-вывод</span>
+                <div class="pbar-spacer"></div>
+                <button class="gen-btn" id="commentBtn" onclick="addComments()">Добавить комментарии</button>
+                <button class="icon-btn" title="Копировать JSON" onclick="copyJson()">
+                  <img src="./icons/copy.png" width="28" height="28" style="display:block;opacity:.7">
+                </button>
+              </div>
+              <div class="output-area" id="jsonArea2" style="flex:1"><span class="out-dim">-- запусти код чтобы увидеть JSON-обёртку</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- DIVIDER -->
+      <div class="pdivider" id="divH"><div class="pdivider-inner"></div></div>
+
+      <!-- OUTPUT ZONE -->
+      <div id="outputZone" class="panel panel-output">
+        <!-- TABS MODE -->
+        <div id="outputTabs" style="display:flex;flex-direction:column;height:100%">
+          <div class="pbar">
+            <div class="ptab active" id="tabOutput" onclick="switchOutputTab('output')">Вывод</div>
+            <div class="ptab" id="tabDeep" onclick="switchOutputTab('deep')">Действия агента</div>
+          </div>
+          <div id="outputPane" style="display:flex;flex-direction:column;flex:1;min-height:0">
+            <div class="output-area" id="outputContent"><span class="out-dim">-- нажми Запустить</span></div>
+          </div>
+          <div id="deepPane" style="display:none;flex-direction:column;flex:1;min-height:0">
+            <div class="output-area"><span class="out-dim">-- действия агента будут отображаться здесь...</span></div>
+          </div>
+        </div>
+        <!-- SPLIT MODE -->
+        <div id="outputSplit" style="display:none;height:100%">
+          <div class="split-row" style="border-radius:0;border:none;height:100%">
+            <div class="split-half">
+              <div class="pbar"><span class="ptab-plain">Вывод</span></div>
+              <div class="output-area" id="outputContent2"><span class="out-dim">-- нажми Запустить</span></div>
+            </div>
+            <div class="split-half">
+              <div class="pbar"><span class="ptab-plain">Действия агента</span></div>
+              <div class="output-area" id="deepContent2"><span class="out-dim">-- анализ кода появится здесь</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- VERTICAL DIVIDER -->
+    <div class="vdivider" id="divV"><div class="vdivider-inner"></div></div>
+
+    <!-- CHAT PANEL -->
+    <div id="chatZone" class="panel-chat">
+      <!-- TABS MODE -->
+      <div id="chatTabs" style="display:flex;flex-direction:column;height:100%">
+        <div class="chat-header">
+          <div class="chat-avatar" id="clipperAvatar">
+            <img src="./icons/clipper.png" width="45" height="45" style="display:block;position:relative;z-index:1">
+          </div>
+          <div class="chat-tabs">
+            <div class="chat-tab active" id="ctabChat" onclick="switchChatTab('chat')">Чат</div>
+            <div class="chat-tab" id="ctabCtx" onclick="switchChatTab('ctx')">Добавить контекст</div>
+          </div>
+        </div>
+        <div id="chatView" style="display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden">
+          <div class="chat-messages" id="chatMessages" style="flex:1;min-height:0"></div>
+          <div style="display:flex;align-items:center;gap:6px;padding:4px 10px 0;font-size:10px;color:var(--text2)">
+            <label style="display:flex;align-items:center;gap:5px;cursor:pointer;user-select:none">
+              <input type="checkbox" id="chkAdvancedMode" onchange="syncAdvancedMode(this.checked)" style="display:none">
+              <span id="advToggle" style="display:inline-flex;align-items:center;width:28px;height:15px;background:var(--border);border-radius:8px;cursor:pointer;transition:background .2s;position:relative">
+                <span id="advThumb" style="width:11px;height:11px;background:#fff;border-radius:50%;position:absolute;left:2px;transition:left .2s"></span>
+              </span>
+              <span>Продвинутый режим</span>
+            </label>
+          </div>
+          <div class="chat-input-row">
+            <button class="chat-attach" title="Прикрепить">+</button>
+            <input class="chat-input" id="chatInput" placeholder="Спроси что-нибудь..." />
+            <button class="chat-send" onclick="sendMsg()">
+              <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 7H2M8 3l4 4-4 4"/></svg>
+            </button>
+          </div>
+        </div>
+        <div id="ctxView" style="display:none;flex-direction:column;flex:1;min-height:0;overflow:hidden">
+          <textarea class="ctx-area" id="ctxEditor" spellcheck="false" placeholder='{"wf":{"vars":{},"initVariables":{}}}'></textarea>
+          <div class="ctx-hint">wf.vars · wf.initVariables</div>
+        </div>
+      </div>
+      <!-- SPLIT MODE -->
+      <div id="chatSplit" style="display:none;height:100%">
+        <div class="split-row" style="flex-direction:column;border-radius:0;border:none;height:100%">
+          <div class="split-half" style="border-left:none;border-bottom:1px solid var(--border)">
+            <div class="pbar" style="border-radius:var(--radius) var(--radius) 0 0">
+              <span class="ptab-plain">Добавить контекст</span>
+            </div>
+            <textarea class="ctx-area" id="ctxEditor2" spellcheck="false" placeholder='{"wf":{"vars":{},"initVariables":{}}}'></textarea>
+          </div>
+          <div class="split-half" style="border-left:none">
+            <div class="chat-header" style="border-radius:0">
+              <div class="chat-avatar">
+                <img src="./icons/clipper.png" width="28" height="28" style="display:block;position:relative;z-index:1">
+              </div>
+              <span class="chat-tab active" style="cursor:default">Чат</span>
+            </div>
+            <div class="chat-messages" id="chatMessages2" style="flex:1;min-height:0"></div>
+            <div style="display:flex;align-items:center;gap:6px;padding:4px 10px 0;font-size:10px;color:var(--text2)">
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;user-select:none">
+                <span id="advToggle2" style="display:inline-flex;align-items:center;width:28px;height:15px;background:var(--border);border-radius:8px;cursor:pointer;transition:background .2s;position:relative" onclick="syncAdvancedMode(!window._advancedMode)">
+                  <span id="advThumb2" style="width:11px;height:11px;background:#fff;border-radius:50%;position:absolute;left:2px;transition:left .2s"></span>
+                </span>
+                <span>Продвинутый режим</span>
+              </label>
+            </div>
+            <div class="chat-input-row" style="border-radius:0 0 var(--radius) var(--radius)">
+              <button class="chat-attach">+</button>
+              <input class="chat-input" id="chatInput2" placeholder="Спроси что-нибудь..." />
+              <button class="chat-send" onclick="sendMsg2()">
+                <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 7H2M8 3l4 4-4 4"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
   </div>
 </div>
-
 
 <script src="app.js"></script>
 </body>

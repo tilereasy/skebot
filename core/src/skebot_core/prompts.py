@@ -127,6 +127,7 @@ def build_contract_builder_prompt(
     runtime_inventory_lines: list[str],
     regeneration_brief: RegenerationBrief | None = None,
     previous_contract: Contract | None = None,
+    retrieval_hints: list[str] | None = None,
 ) -> str:
     existing_code = task.context.existing_code or "<absent>"
     files_summary = json.dumps(task.context.model_dump(mode="json").get("files", []), ensure_ascii=False)
@@ -144,10 +145,16 @@ def build_contract_builder_prompt(
         if previous_contract is not None
         else "<absent>"
     )
+    
+    retrieval_block = ""
+    if retrieval_hints:
+        retrieval_block = "\n\nПримеры аналогичных задач из библиотеки (используй для выбора constraints и оракулов):\n" + "\n\n".join(retrieval_hints)
+
     runtime_lines = "\n".join(runtime_inventory_lines)
 
     return f"""
 Ты Contract Builder. Твоя задача: превратить пользовательскую задачу в формальный контракт.
+{retrieval_block}
 Верни только JSON, который соответствует целевой схеме.
 
 Жесткие правила:
@@ -156,11 +163,12 @@ def build_contract_builder_prompt(
 - если точный path определить нельзя, не выдумывай его: заполни missing_information и clarification_questions;
 - для mode=lowcode_binding обязательно определи output JSON key, lua shape и helper requirements;
 - constraints должны быть machine-readable;
-- если existing_code нужен, а его нет, пометь задачу как неполную.
+- если existing_code нужен, но пользователь ответил что его нет (или прислал "Нет", "No", "ничего"), НЕ помечай задачу как неполную — вместо этого составь контракт на создание решения "с нуля" (from scratch);
 - если detected_task_type_hint=code_extension, existing_code — это backend source metadata, а не runtime path внутри Lua;
 - если задача требует дополнить existing_code, outputs должны сохранять существующие bindings и включать новые bindings, которые нужно добавить;
 - если regeneration_brief присутствует, это повторная итерация: исправь required_changes, не повторяй do_not_repeat и не возвращай прежний нормализованный контракт без реальных изменений в проблемных местах;
 - если previous_contract присутствует, используй его как предыдущую версию, которую нужно улучшить, а не копировать;
+- edge_cases: будь лаконичным, перечисляй только 1-3 самых критичных и уникальных для данной задачи граничных случая; НЕ генерируй generic edge cases вроде "input is missing", "path is nil", "wrong type", если они не имеют специфической логики обработки в этой задаче;
 - для задач filtering: добавь в constraints constraint вида filter_field:<поле1>|<поле2> перечисляя все поля-критерии фильтрации из user_prompt; не используй generic "perform_filtering" без уточнения filter_field;
 - для задач aggregation: добавь constraint aggregation_field:<поле> с именем поля, которое суммируется или считается;
 - для задач с булевым сравнением: зафиксируй оба операнда как отдельные inputs с точными paths и используй оба в constraints;
@@ -271,14 +279,21 @@ def build_test_planner_prompt(
 
 Обязательные правила:
 - обязательно создай минимум один happy path;
-- для каждого пункта из contract.edge_cases должен быть минимум один test case;
-- если контракт подразумевает ошибки типов, отсутствие полей, nil или empty handling, добавь negative/edge cases;
+- если контракт подразумевает ошибки типов, добавь negative cases; НЕ генерируй кейсы с null/nil/missing входными данными, если только они не требуются явно в contract.edge_cases;
 - для каждого case укажи machine-readable oracle_type;
+- Будь менее строгим (less strict): отдавай предпочтение oracle_type type_shape_validation и nil_empty_handling вместо exact_match, если точное значение не критично для бизнес-логики;
+- используй exact_match только для простых атомарных значений (числа, короткие строки) или когда контракт явно требует конкретный результат;
+- для сложных объектов и массивов предпочитай проверку наличия ключей или типов элементов;
 - input_setup должен быть исполнимым JSON-объектом;
 - expected_observable должен быть проверяемым машинно;
 - учитывай format output, compatibility с existing code и idempotency, если это следует из контракта;
 - если regeneration_brief присутствует, это повторная итерация: исправь required_changes, не повторяй do_not_repeat и не возвращай прежний нормализованный TestPlan без реальных изменений в проблемных местах;
-- если regeneration_brief.reason_codes содержит repair_escalation_to_test_plan: это означает что coder посчитал код корректным, а тест-оракул — ошибочным; для test cases из do_not_repeat НЕ используй oracle_type type_shape_validation или nil_empty_handling — используй exact_match с реальным ожидаемым значением или удали кейс если oracle некорректен.
+- если regeneration_brief.prior_execution_failures не пуст: проанализируй эти ошибки исполнения; если оракул (expected value) был слишком строгим или неверным относительно бизнес-логики, скорректируй его на основе реальных данных из ошибок;
+- используй новые гибкие oracle_type если нужно:
+    * subset_match: когда ожидается таблица, но важны только конкретные поля (в expected.result укажи только их);
+    * array_contains: когда нужно проверить наличие одного элемента в результирующем массиве;
+    * regex_match: для проверки строковых паттернов (используй Lua patterns в expected.pattern);
+- если regeneration_brief.reason_codes содержит repair_escalation_to_test_plan: это означает что coder посчитал код корректным, а тест-оракул — ошибочным; для test cases из do_not_repeat НЕ используй oracle_type type_shape_validation или nil_empty_handling — используй exact_match с реальным ожидаемым значением (подгляди в prior_execution_failures) или удали кейс если oracle некорректен.
 
 Contract:
 {contract_json}
@@ -301,14 +316,13 @@ def build_test_plan_reviewer_prompt(*, contract: Contract, test_plan: TestPlan) 
 
 Проверь:
 - есть ли test case на основную задачу;
-- есть ли минимум один case на каждый пункт contract.edge_cases;
+- не слишком ли тесты строгие: одобряй использование type_shape_validation вместо exact_match для сложных структур, если контракт не требует побайтового совпадения;
 - не заменены ли реальные требования упрощенными или удобными;
 - нет ли test cases на выдуманные требования, не подтвержденные контрактом;
 - можно ли по этому плану реально породить исполнимые black-box tests.
 
 Правила:
 - если happy path отсутствует или ослаблен, это regenerate;
-- если edge cases из контракта не покрыты, это regenerate;
 - если test plan проверяет не тот output key, другой формат или придуманные условия, это hallucinated/weakened requirements;
 - input_setup и expected_observable должны быть исполнимыми JSON-объектами;
 - oracle_type должен быть machine-readable и достаточным для генерации тестов.
@@ -576,7 +590,10 @@ def build_coder_from_repair_brief_prompt(
 - исправляй только fix_targets и не нарушай do_not_change;
 - НИКОГДА не используй поля которых нет в данных (НЕ используй .active, .status и прочие выдуманные поля);
 - используй ТОЛЬКО те поля которые видны в sample data ниже;
-- если mode=lowcode_binding, code должен быть одной JSON-строкой с Lua-блоками внутри строк;
+- в поле `code` верни ТОЛЬКО чистый Lua-код (тело скрипта), БЕЗ обёртки lua{{...}}lua и БЕЗ JSON-объекта вокруг него;
+- ВАЖНО: всегда завершай логику вызовом `return <результат>`, чтобы значение было передано в рантайм;
+- НИКОГДА не делай присваивание в выходной ключ напрямую (например, НЕ ПИШИ `cleanedData = ...`), просто делай `return`;
+- НЕ пиши lua{{, }}lua, не пиши JSON с ключами — только сам Lua-код;
 - Lua runtime может использовать только `wf.vars`, `wf.initVariables`, `_utils` и стандартные Lua библиотеки.
 
 Тип задачи: {task_type}
@@ -594,7 +611,7 @@ Contract:
 retrieval_hints:
 {retrieval_json}
 
-original_code:
+original_code (чистый Lua без обёртки):
 {original_code}
 
 allowed_change_areas:

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Annotated, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, field_validator, model_validator
 from skebot_core.iteration_policy import budget_for_level_name
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 NonEmptyString = Annotated[str, Field(min_length=1)]
@@ -447,9 +451,9 @@ class TaskContextFile(SchemaModel):
 
 class TaskContext(SchemaModel):
     existing_code: str | None = None
-    runtime_payload: dict[str, Any] | None = None
+    runtime_payload: dict[str, Any] = Field(default_factory=lambda: {"wf": {"vars": {}}})
     files: list[TaskContextFile] = Field(default_factory=list)
-    clarification_history: list["ClarificationTurn"] = Field(default_factory=list)
+    clarification_history: list[ClarificationTurn] = Field(default_factory=list)
 
 
 class UISettings(SchemaModel):
@@ -460,6 +464,7 @@ class UISettings(SchemaModel):
     auto_repair: bool
     enable_retrieval: bool
     generate_md_explanation: bool
+    fast_mode: bool = True
 
 
 class TaskEnvelope(SchemaModel):
@@ -469,14 +474,34 @@ class TaskEnvelope(SchemaModel):
         json_schema_extra={"examples": [TASK_ENVELOPE_EXAMPLE]},
     )
 
-    task_id: UUID
-    session_id: UUID
-    created_at: datetime
-    language: NonEmptyString
-    mode: TaskMode
+    task_id: UUID = Field(default_factory=uuid4)
+    session_id: UUID = Field(default_factory=uuid4)
+    created_at: datetime = Field(default_factory=_utcnow)
+    language: NonEmptyString = "ru"
+    mode: TaskMode = TaskMode.LOWCODE_BINDING
     user_prompt: NonEmptyString
-    context: TaskContext
-    ui_settings: UISettings
+    context: TaskContext = Field(default_factory=TaskContext)
+    ui_settings: UISettings = Field(
+        default_factory=lambda: UISettings(
+            show_contract=True,
+            show_test_plan=True,
+            show_stage_summaries=True,
+            auto_execute_tests=True,
+            auto_repair=True,
+            enable_retrieval=True,
+            generate_md_explanation=False,
+            fast_mode=False,
+        )
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def ensure_context(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "context" not in data:
+            data["context"] = {"runtime_payload": {"wf": {"vars": {}}}}
+        elif isinstance(data, dict) and data.get("context") is None:
+            data["context"] = {"runtime_payload": {"wf": {"vars": {}}}}
+        return data
 
     @field_validator("created_at")
     @classmethod
@@ -827,8 +852,9 @@ class RegenerationBrief(SchemaModel):
     artifact_fingerprint: NonEmptyString
     review_fingerprint: NonEmptyString
     strategy_level: PositiveInt = 1
-    required_changes: list[NonEmptyString] = Field(min_length=1)
+    required_changes: list[NonEmptyString] = Field(default_factory=list)
     do_not_repeat: list[NonEmptyString] = Field(default_factory=list)
+    prior_execution_failures: list[str] = Field(default_factory=list)
 
 
 class UserSuggestionsDraft(SchemaModel):

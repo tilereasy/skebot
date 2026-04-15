@@ -81,7 +81,7 @@ class SuggestionGenerator:
                 GenerationSettings(
                     prompt_template_id="user_suggestions",
                     temperature=0.1,
-                    num_predict=384,
+                    num_predict=1024,
                     json_retries=1,
                 ),
             )

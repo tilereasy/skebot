@@ -79,6 +79,7 @@ from skebot_core.prompts import (
     build_test_planner_prompt,
     build_user_suggestions_prompt,
 )
+from skebot_core.retriever import Snippet, SnippetRetriever
 from skebot_core.suggestion_generator import SuggestionGenerator, SuggestionGeneratorConfig
 from skebot_core.test_planner import (
     DraftPlanCase,
@@ -222,6 +223,8 @@ __all__ = [
     "ReviewDecision",
     "ReviewDecisionType",
     "RootCause",
+    "Snippet",
+    "SnippetRetriever",
     "SQLiteArtifactStore",
     "RuntimeErrorEntry",
     "StoredArtifact",

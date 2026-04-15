@@ -1,57 +1,84 @@
 x-core-service: &core-service
   build:
     context: ./core
+  networks:
+    - skebot-net
+  extra_hosts:
+    - "host.docker.internal:host-gateway"   # Linux: позволяет обращаться к хосту как host.docker.internal
   environment:
     ARTIFACT_STORE_PATH: ${SKEBOT_ARTIFACT_STORE_PATH:-/app/data/skebot_artifact_store.sqlite3}
-    LLM_SERVER_URL: http://host.docker.internal:11434
-    OLLAMA_URL: http://host.docker.internal:11434
-    OLLAMA_MODEL: ${SKEBOT_OLLAMA_MODEL:-qwen2.5-coder:3b}
+    LLM_SERVER_URL: ${SKEBOT_LLM_SERVER_URL:-http://ollama:11434}
+    OLLAMA_URL: ${SKEBOT_LLM_SERVER_URL:-http://ollama:11434}
+    OLLAMA_MODEL: ${SKEBOT_OLLAMA_MODEL:-qwen2.5-coder:7b}
     OLLAMA_NUM_CTX: ${SKEBOT_OLLAMA_NUM_CTX:-4096}
     OLLAMA_NUM_PREDICT: ${SKEBOT_OLLAMA_NUM_PREDICT:-256}
     OLLAMA_NUM_BATCH: ${SKEBOT_OLLAMA_NUM_BATCH:-1}
     OLLAMA_NUM_PARALLEL: ${SKEBOT_OLLAMA_NUM_PARALLEL:-1}
-    EXECUTOR_SERVICE_URL: ${SKEBOT_EXECUTOR_SERVICE_URL:-http://executor:8001}
+    EXECUTOR_SERVICE_URL: http://executor:8001
     EXECUTOR_LUA_BINARY: ${SKEBOT_EXECUTOR_LUA_BINARY:-lua5.5}
     EXECUTOR_LUAC_BINARY: ${SKEBOT_EXECUTOR_LUAC_BINARY:-luac5.5}
     EXECUTOR_EXPECTED_LUA_VERSION: ${SKEBOT_EXECUTOR_EXPECTED_LUA_VERSION:-Lua 5.5}
   volumes:
     - skebot-core-data:/app/data
-  extra_hosts:
-    - "host.docker.internal:host-gateway"
+  depends_on:
+    ollama:
+      condition: service_healthy
+      required: false   # пропускается если ollama не запущена (режим лаунчера)
 
 services:
+  # Ollama в контейнере — только при запуске через профиль "containerized".
+  # При использовании skebot-launcher этот сервис не стартует;
+  # лаунчер управляет локальной Ollama и передаёт SKEBOT_LLM_SERVER_URL сам.
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["containerized"]
+    networks:
+      - skebot-net
+    volumes:
+      - ollama-data:/root/.ollama
+    # Убрать блок deploy, если GPU недоступен (CPU-only режим)
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
   backend-orchestrator:
     <<: *core-service
     image: skebot-backend-orchestrator:dev
-    command: ["uvicorn", "backend_orchestrator.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "8000:8000"
+    command: ["uvicorn", "backend_orchestrator.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
   executor:
     <<: *core-service
     image: skebot-executor:dev
     command: ["uvicorn", "executor.main:app", "--host", "0.0.0.0", "--port", "8001"]
-    ports:
-      - "8001:8001"
 
   frontend:
     build:
       context: ./frontend
     image: skebot-frontend:dev
+    networks:
+      - skebot-net
     ports:
       - "3000:3000"
-    environment:
-      LLM_SERVER_URL: ${SKEBOT_LLM_SERVER_URL:-http://localhost:11434}
-      OLLAMA_URL: ${SKEBOT_OLLAMA_URL:-http://localhost:11434}
-      OLLAMA_MODEL: ${SKEBOT_OLLAMA_MODEL:-qwen2.5-coder:3b}
-      OLLAMA_NUM_CTX: ${SKEBOT_OLLAMA_NUM_CTX:-4096}
-      OLLAMA_NUM_PREDICT: ${SKEBOT_OLLAMA_NUM_PREDICT:-256}
-      OLLAMA_NUM_BATCH: ${SKEBOT_OLLAMA_NUM_BATCH:-1}
-      OLLAMA_NUM_PARALLEL: ${SKEBOT_OLLAMA_NUM_PARALLEL:-1}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     depends_on:
       - backend-orchestrator
 
+networks:
+  skebot-net:
+    driver: bridge
+
 volumes:
   skebot-core-data:
+  ollama-data:
