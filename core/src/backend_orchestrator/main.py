@@ -24,6 +24,7 @@ from skebot_core.suggestion_generator import SuggestionGenerator
 from skebot_core.test_planner import TestPlanner
 from skebot_core.test_plan_reviewer import TestPlanReviewer
 from skebot_core.tester import Tester
+from lua_validator import LuaValidator
 
 
 class PipelineRunResponse(BaseModel):
@@ -39,6 +40,11 @@ class PipelineRunResponse(BaseModel):
 class GenerateResponse(PipelineRunResponse):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
 
+    code: str | None = None
+    suggestions: list[str] = Field(default_factory=list)
+
+
+class CleanGenerateResponse(BaseModel):
     code: str | None = None
     suggestions: list[str] = Field(default_factory=list)
 
@@ -97,6 +103,7 @@ app.state.suggestion_generator = SuggestionGenerator(
     llm_adapter=app.state.llm_adapter,
     artifact_store=app.state.artifact_store,
 )
+app.state.lua_validator = LuaValidator()
 app.state.orchestrator = PipelineOrchestrator(
     artifact_store=app.state.artifact_store,
     contract_builder=app.state.contract_builder,
@@ -106,6 +113,7 @@ app.state.orchestrator = PipelineOrchestrator(
     coder=app.state.coder,
     tester=app.state.tester,
     executor_client=app.state.executor_client,
+    lua_validator=app.state.lua_validator,
 )
 
 
@@ -135,27 +143,27 @@ def _serialize_pipeline_result(result: OrchestrationResult) -> PipelineRunRespon
 
 @app.post(
     "/generate",
-    response_model=GenerateResponse,
+    response_model=CleanGenerateResponse,
     tags=["generation"],
-    summary="Run full pipeline and return final code plus user suggestions",
+    summary="Generate code from user prompt",
     operation_id="generate",
 )
-async def generate_code(task: TaskEnvelope) -> GenerateResponse:
+async def generate_code(task: TaskEnvelope) -> CleanGenerateResponse:
+    # Запускаем пайплайн и ждем завершения (или остановки на уточнение)
     result = app.state.orchestrator.start_job(task)
-    pipeline = _serialize_pipeline_result(result)
+    
+    # Извлекаем финальный код
     candidate = _get_latest_artifact_model(result.job_id, "code_candidate", CodeCandidate)
+    
+    # Генерируем предложения по улучшению на основе финального состояния
     suggestion_artifact = app.state.suggestion_generator.generate_for_job(
         result.job_id,
         status=result.status,
         current_stage=result.current_stage,
         stop_reason=result.stop_reason,
     )
-    return GenerateResponse(
-        job_id=pipeline.job_id,
-        status=pipeline.status,
-        current_stage=pipeline.current_stage,
-        iteration_count=pipeline.iteration_count,
-        stop_reason=pipeline.stop_reason,
+    
+    return CleanGenerateResponse(
         code=candidate.code if candidate is not None else None,
         suggestions=app.state.suggestion_generator.flatten(suggestion_artifact),
     )
@@ -165,23 +173,68 @@ async def generate_code(task: TaskEnvelope) -> GenerateResponse:
     "/pipeline/run",
     response_model=PipelineRunResponse,
     tags=["orchestration"],
-    summary="Run full agent generation pipeline",
+    summary="Run full agent generation pipeline in background",
 )
 @app.post("/jobs/run", response_model=PipelineRunResponse, include_in_schema=False)
-async def run_job(task: TaskEnvelope) -> PipelineRunResponse:
-    result = app.state.orchestrator.start_job(task)
-    return _serialize_pipeline_result(result)
+async def run_job(task: TaskEnvelope, background_tasks: BackgroundTasks) -> PipelineRunResponse:
+    from skebot_core.orchestrator import WorkflowStage
+    from skebot_core.schemas import AgentEventStatus
+    
+    app.state.orchestrator._ensure_session(task)
+    job = app.state.artifact_store.create_job(
+        task.session_id,
+        status=AgentEventStatus.PENDING,
+        current_stage=WorkflowStage.TASK_INTAKE,
+    )
+    app.state.artifact_store.save_artifact(job.id, "task_envelope", task, version=1)
+    
+    from .chat_router import run_pipeline_background
+    background_tasks.add_task(
+        run_pipeline_background, 
+        app.state.orchestrator, 
+        app.state.artifact_store, 
+        task, 
+        str(job.id)
+    )
+
+    return PipelineRunResponse(
+        job_id=job.id,
+        status=AgentEventStatus.PENDING,
+        current_stage=WorkflowStage.TASK_INTAKE,
+        iteration_count=0,
+        stop_reason="started",
+    )
 
 
 @app.post("/jobs/{job_id}/resume", response_model=PipelineRunResponse)
-async def resume_job(job_id: str) -> PipelineRunResponse:
+async def resume_job(job_id: str, background_tasks: BackgroundTasks) -> PipelineRunResponse:
     try:
-        result = app.state.orchestrator.resume_job(job_id)
+        job = app.state.artifact_store.get_job(job_id)
+        # Check if job is in a state that can be resumed
+        from skebot_core.schemas import AgentEventStatus
+        if job.status not in {AgentEventStatus.PENDING, AgentEventStatus.WAITING_USER_CLARIFICATION}:
+             raise HTTPException(status_code=400, detail=f"Job {job_id} is in status {job.status} and cannot be resumed")
+
+        from .chat_router import run_pipeline_background
+        background_tasks.add_task(
+            run_pipeline_background,
+            app.state.orchestrator,
+            app.state.artifact_store,
+            None, # Task is already in artifact store
+            job_id
+        )
     except ArtifactStoreNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return _serialize_pipeline_result(result)
+    
+    return PipelineRunResponse(
+        job_id=UUID(job_id),
+        status=AgentEventStatus.PENDING,
+        current_stage=job.current_stage,
+        iteration_count=job.iteration_count,
+        stop_reason="resumed",
+    )
 
 
 @app.get("/jobs/{job_id}/history")

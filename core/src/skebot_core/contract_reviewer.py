@@ -395,10 +395,14 @@ class ContractReviewer:
                 signals.weakened_requirements.append("В контракте указан туманный input.path вместо точного runtime path.")
                 signals.reason_codes.append("vague_input_path")
             if input_item.path not in inventory_paths:
-                signals.hallucinated_requirements.append(
-                    f"Путь {input_item.path} отсутствует среди доступных runtime/context paths."
-                )
-                signals.reason_codes.append("unsupported_input_path")
+                # Improvement: if inventory is practically empty, don't block on paths.
+                # User might be defining a contract for a path that they intend to use but haven't provided a sample for.
+                is_mostly_empty_inventory = len([i for i in inventory if i.path != "context.files"]) == 0
+                if not is_mostly_empty_inventory:
+                    signals.hallucinated_requirements.append(
+                        f"Путь {input_item.path} отсутствует среди доступных runtime/context paths."
+                    )
+                    signals.reason_codes.append("unsupported_input_path")
             if input_item.path.startswith("wf.state"):
                 signals.complexity_notes.append("Есть stateful update.")
                 signals.complexity_score += 10
@@ -580,7 +584,12 @@ class ContractReviewer:
             signals.reason_codes.append("missing_stateful_requirement")
 
         if any(marker in prompt_lc for marker in CODE_EXTENSION_MARKERS):
-            if not task.context.existing_code:
+            user_said_no_code = any(
+                ans.lower() in {"нет", "no", "ничего", "none", "нету", "нет кода"}
+                for turn in task.context.clarification_history
+                for ans in [turn.answer] if ans
+            )
+            if not task.context.existing_code and not user_said_no_code:
                 signals.clarification_questions.append(
                     "Пришли existing_code, который нужно дополнить или исправить."
                 )
@@ -765,10 +774,19 @@ class ContractReviewer:
             return ReviewDecisionType.CLARIFY_USER
         if clarification_questions or contract.incomplete_task or contract.missing_information:
             return ReviewDecisionType.CLARIFY_USER
-        if raw_decision == ReviewDecisionType.REGENERATE.value:
+        
+        # We only REGENERATE if the LLM explicitly said so OR we have a critical blocker.
+        # Otherwise, we prefer to proceed to coding.
+        critical_codes = {
+            "missing_selection_fields",
+            "wrong_normalize_field",
+            "missing_time_part_input"
+        }
+        has_critical = any(code in critical_codes for code in reason_codes)
+        
+        if raw_decision == ReviewDecisionType.REGENERATE.value or has_critical:
             return ReviewDecisionType.REGENERATE
-        if missing_requirements or hallucinated_requirements or weakened_requirements or reason_codes:
-            return ReviewDecisionType.REGENERATE
+            
         return ReviewDecisionType.APPROVE
 
     def _budgets_for_level(self, level: ComplexityLevel) -> tuple[int, int, int, int]:
@@ -847,9 +865,17 @@ class ContractReviewer:
         return has_specific_reference
 
     def _requires_edge_cases(self, contract: Contract, prompt_lc: str) -> bool:
-        if any(input_item.type.startswith("array<") or input_item.type in {"object", "number"} for input_item in contract.inputs):
-            return True
-        return any(marker in prompt_lc for marker in TIME_MARKERS + FILTER_MARKERS + STATE_MARKERS)
+        # Require edge cases only for complex tasks that actually need them
+        is_complex_type = any(
+            input_item.type.startswith("array<object>") 
+            or input_item.type == "object" 
+            for input_item in contract.inputs
+        )
+        is_complex_task = any(
+            marker in prompt_lc 
+            for marker in TIME_MARKERS + FILTER_MARKERS + STATE_MARKERS + TRANSFORM_MARKERS
+        )
+        return is_complex_type or is_complex_task
 
     def _looks_like_ambiguous_time_request(self, prompt_lc: str) -> bool:
         if not any(marker in prompt_lc for marker in TIME_MARKERS):

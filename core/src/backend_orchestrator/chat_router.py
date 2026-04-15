@@ -65,11 +65,11 @@ def create_task_envelope_from_chat(
     )
 
 
-def run_pipeline_background(orchestrator, artifact_store, task_envelope: TaskEnvelope, job_id: str):
+def run_pipeline_background(orchestrator, artifact_store, task_envelope: TaskEnvelope | None, job_id: str):
     """Запускает пайплайн в фоне."""
     try:
-        # Получаем job и запускаем пайплайн
-        orchestrator.run_job(job_id)
+        # resume_job runs the loop for the job
+        orchestrator.resume_job(job_id)
     except Exception as e:
         # Логируем ошибку
         print(f"Pipeline error for job {job_id}: {e}")

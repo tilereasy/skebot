@@ -419,6 +419,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
                 lua_binary=str(self.lua_binary),
                 luac_binary=str(self.luac_binary),
             ),
+            lua_validator=None,
         )
         task = make_task()
 
@@ -456,6 +457,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
                 lua_binary=str(self.lua_binary),
                 luac_binary=str(self.luac_binary),
             ),
+            lua_validator=None,
         )
         task = make_time_clarification_task()
 
@@ -486,6 +488,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
                 lua_binary=str(self.lua_binary),
                 luac_binary=str(self.luac_binary),
             ),
+            lua_validator=None,
         )
         task = make_task()
 
@@ -517,6 +520,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
             coder=FakeCoder(self.store),
             tester=Tester(artifact_store=self.store),
             executor_client=FakeExecutorClient(self.store),
+            lua_validator=None,
         )
         task = make_task()
 
@@ -547,6 +551,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
             coder=RobustCoder(self.store),
             tester=Tester(artifact_store=self.store),
             executor_client=FakeRuntimeMismatchExecutorClient(self.store),
+            lua_validator=None,
         )
         task = make_task()
 
@@ -573,6 +578,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
             coder=FakeCoder(self.store),
             tester=Tester(artifact_store=self.store),
             executor_client=FakeExecutorClient(self.store),
+            lua_validator=None,
         )
         task = make_task()
         session = self.store.create_session(task.ui_settings, session_id=task.session_id, created_at=task.created_at)
@@ -675,6 +681,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
             coder=NoopRepairCoder(self.store),
             tester=Tester(artifact_store=self.store),
             executor_client=FakeExecutorClient(self.store),
+            lua_validator=None,
         )
         task = make_task()
 

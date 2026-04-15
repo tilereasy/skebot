@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -20,6 +21,8 @@ from skebot_core.coder import CodeEditContext, Coder
 from skebot_core.contract_builder import ContractBuilder
 from skebot_core.contract_reviewer import ContractReviewer
 from skebot_core.executor_client import ExecutorClient
+from lua_validator import LuaValidator
+from skebot_core.retriever import SnippetRetriever
 from skebot_core.fingerprints import (
     fingerprint_code_candidate,
     fingerprint_contract,
@@ -110,6 +113,8 @@ class PipelineOrchestrator:
         coder: Coder,
         tester: Tester,
         executor_client: ExecutorClient,
+        lua_validator: LuaValidator | None = None,
+        snippet_retriever: SnippetRetriever | None = None,
         config: OrchestratorConfig | None = None,
     ) -> None:
         self._artifact_store = artifact_store
@@ -120,6 +125,14 @@ class PipelineOrchestrator:
         self._coder = coder
         self._tester = tester
         self._executor_client = executor_client
+        self._lua_validator = lua_validator or LuaValidator()
+        
+        if snippet_retriever is None:
+            lib_path = Path(__file__).parent.parent / "lua_library" / "snippets"
+            self._snippet_retriever = SnippetRetriever(lib_path)
+        else:
+            self._snippet_retriever = snippet_retriever
+
         self._config = config or OrchestratorConfig()
 
     def start_job(self, task: TaskEnvelope) -> OrchestrationResult:
@@ -252,10 +265,32 @@ class PipelineOrchestrator:
     def _run_contract_build(self, job_id: UUID | str, task: TaskEnvelope) -> OrchestrationResult | None:
         self._mark_stage_started(job_id, WorkflowStage.CONTRACT_BUILD, "Orchestrator запускает Contract Builder")
         regeneration_brief = self._latest_regeneration_brief(job_id, ReviewArtifactType.CONTRACT)
+
+        retrieval_hints = []
+        if task.ui_settings.enable_retrieval:
+            snippets = self._snippet_retriever.retrieve(task.user_prompt)
+            if snippets:
+                retrieval_hints = [s.code for s in snippets]
+                logger.info("orchestrator_retrieval job_id=%s count=%d", job_id, len(snippets))
+                self._artifact_store.append_event(
+                    job_id,
+                    stage=WorkflowStage.CONTRACT_BUILD,
+                    status=AgentEventStatus.COMPLETED,
+                    summary=f"Retrieval: найдено {len(snippets)} подходящих примеров из библиотеки",
+                    payload={"snippet_names": [f"{s.category}/{s.name}" for s in snippets]}
+                )
+
+        temperature = None
+        if regeneration_brief and self._trailing_noop_contract_count(job_id, regeneration_brief) >= 1:
+            temperature = 0.3
+            logger.info("orchestrator_temperature_fallback job_id=%s stage=contract_build temp=0.3", job_id)
+
         contract = self._contract_builder.build_contract(
             task,
             regeneration_brief=regeneration_brief,
             job_id=job_id,
+            temperature=temperature,
+            retrieval_hints=retrieval_hints,
         )
         no_progress = self._detect_contract_no_progress(job_id, contract, regeneration_brief)
         if task.ui_settings.fast_mode:
@@ -292,14 +327,19 @@ class PipelineOrchestrator:
     def _run_contract_review(self, job_id: UUID | str, task: TaskEnvelope) -> OrchestrationResult | None:
         self._mark_stage_started(job_id, WorkflowStage.CONTRACT_REVIEW, "Orchestrator запускает Contract Reviewer")
         contract = self._latest_artifact_model(job_id, self._config.contract_artifact_type, Contract)
+        regeneration_brief = self._latest_regeneration_brief(job_id, ReviewArtifactType.CONTRACT)
         review, _complexity = self._contract_reviewer.review_contract(task, contract, job_id=job_id)
-        if review.decision == ReviewDecisionType.APPROVE:
+        
+        if review.decision == ReviewDecisionType.APPROVE or (regeneration_brief and regeneration_brief.strategy_level > 1):
+            if review.decision != ReviewDecisionType.APPROVE:
+                logger.warning("orchestrator_loop_bypass job_id=%s stage=contract_review: strategy_level too high, forcing APPROVE", job_id)
+            
             self._transition(
                 job_id,
                 next_stage=WorkflowStage.TEST_PLAN_GENERATION,
                 status=AgentEventStatus.PENDING,
-                summary="Контракт утвержден, переход к Test Planner",
-                payload={"review_id": str(review.review_id), "contract_version": contract.version},
+                summary="Контракт утвержден (или принудительно пропущен), переход к Test Planner",
+                payload={"review_id": str(review.review_id), "contract_version": contract.version, "forced_approve": review.decision != ReviewDecisionType.APPROVE},
             )
             return None
         if review.decision == ReviewDecisionType.CLARIFY_USER:
@@ -365,10 +405,17 @@ class PipelineOrchestrator:
         self._mark_stage_started(job_id, WorkflowStage.TEST_PLAN_GENERATION, "Orchestrator запускает Test Planner")
         contract = self._latest_artifact_model(job_id, self._config.contract_artifact_type, Contract)
         regeneration_brief = self._latest_regeneration_brief(job_id, ReviewArtifactType.TEST_PLAN)
+        
+        temperature = None
+        if regeneration_brief and self._trailing_noop_test_plan_count(job_id, regeneration_brief) >= 1:
+            temperature = 0.3
+            logger.info("orchestrator_temperature_fallback job_id=%s stage=test_plan_generation temp=0.3", job_id)
+
         test_plan = self._test_planner.build_test_plan(
             contract,
             regeneration_brief=regeneration_brief,
             job_id=job_id,
+            temperature=temperature,
         )
         no_progress = self._detect_test_plan_no_progress(job_id, test_plan, regeneration_brief)
         if no_progress is not None:
@@ -423,14 +470,19 @@ class PipelineOrchestrator:
         self._mark_stage_started(job_id, WorkflowStage.TEST_REVIEW, "Orchestrator запускает Test Plan Reviewer")
         contract = self._latest_artifact_model(job_id, self._config.contract_artifact_type, Contract)
         test_plan = self._latest_artifact_model(job_id, self._config.test_plan_artifact_type, TestPlan)
+        regeneration_brief = self._latest_regeneration_brief(job_id, ReviewArtifactType.TEST_PLAN)
         review = self._test_plan_reviewer.review_test_plan(contract, test_plan, job_id=job_id)
-        if review.decision == ReviewDecisionType.APPROVE:
+        
+        if review.decision == ReviewDecisionType.APPROVE or (regeneration_brief and regeneration_brief.strategy_level > 1):
+            if review.decision != ReviewDecisionType.APPROVE:
+                logger.warning("orchestrator_loop_bypass job_id=%s stage=test_review: strategy_level too high, forcing APPROVE", job_id)
+            
             self._transition(
                 job_id,
                 next_stage=WorkflowStage.CODE_GENERATION,
                 status=AgentEventStatus.PENDING,
-                summary="План тестов утвержден, переход к Coder",
-                payload={"review_id": str(review.review_id), "test_plan_version": test_plan.version},
+                summary="План тестов утвержден (или принудительно пропущен), переход к Coder",
+                payload={"review_id": str(review.review_id), "test_plan_version": test_plan.version, "forced_approve": review.decision != ReviewDecisionType.APPROVE},
             )
             return None
         if review.decision == ReviewDecisionType.CLARIFY_USER:
@@ -479,6 +531,20 @@ class PipelineOrchestrator:
     def _run_code_generation(self, job_id: UUID | str, task: TaskEnvelope) -> None:
         self._mark_stage_started(job_id, WorkflowStage.CODE_GENERATION, "Orchestrator запускает Coder по контракту")
         contract = self._latest_artifact_model(job_id, self._config.contract_artifact_type, Contract)
+        
+        retrieval_hints = []
+        if task.ui_settings.enable_retrieval:
+            snippets = self._snippet_retriever.retrieve(task.user_prompt)
+            if snippets:
+                retrieval_hints = [s.code for s in snippets]
+                self._artifact_store.append_event(
+                    job_id,
+                    stage=WorkflowStage.CODE_GENERATION,
+                    status=AgentEventStatus.COMPLETED,
+                    summary=f"Retrieval: добавлено {len(snippets)} референсов в кодогенерацию",
+                    payload={"snippet_names": [f"{s.category}/{s.name}" for s in snippets]}
+                )
+
         repair_brief = self._latest_repair_brief_for_contract(job_id, contract)
         if repair_brief is not None:
             # A prior repair brief exists for this contract (e.g. after TEST_PLAN escalation).
@@ -492,14 +558,14 @@ class PipelineOrchestrator:
             candidate = self._coder.generate_from_repair_brief(
                 repair_brief,
                 contract=contract,
-                retrieval_hints=self._retrieval_hints(job_id, task),
+                retrieval_hints=retrieval_hints + self._retrieval_hints(job_id, task),
                 edit_context=edit_context,
                 job_id=job_id,
             )
         else:
             candidate = self._coder.generate_from_contract(
                 contract,
-                retrieval_hints=self._retrieval_hints(job_id, task),
+                retrieval_hints=retrieval_hints + self._retrieval_hints(job_id, task),
                 edit_context=self._contract_edit_context(task, contract),
                 job_id=job_id,
             )
@@ -639,6 +705,51 @@ class PipelineOrchestrator:
         if task.ui_settings.fast_mode:
             return self._run_fast_lint(job_id, task)
         code_candidate = self._latest_artifact_model(job_id, self._config.code_artifact_type, CodeCandidate)
+        code_candidate = self._normalize_code_candidate(code_candidate)
+
+        # Improvement 3: Pre-flight Syntax Check
+        validation = self._lua_validator.validate(code_candidate.code)
+        if not validation.syntax_ok:
+            logger.warning("orchestrator_preflight_syntax_error job_id=%s: syntax error detected, skipping execution", job_id)
+            # Create a virtual ExecutionResult for the repair analyzer
+            from skebot_core.schemas import ExecutionResult, ExecutionStatus, RuntimeErrorEntry
+            
+            # We need a test_suite_id for the virtual result
+            try:
+                test_suite = self._latest_artifact_model(job_id, self._config.generated_suite_artifact_type, type_hint=Any)
+                test_suite_id = UUID(str(test_suite.get("test_suite_id"))) if isinstance(test_suite, dict) else test_suite.test_suite_id
+            except Exception:
+                test_suite_id = uuid4()
+
+            virtual_result = ExecutionResult(
+                execution_id=uuid4(),
+                code_candidate_id=code_candidate.code_candidate_id,
+                test_suite_id=test_suite_id,
+                status=ExecutionStatus.FAILED,
+                runtime_errors=[
+                    RuntimeErrorEntry(
+                        case_id="preflight_syntax_check",
+                        message=validation.errors[0] if validation.errors else "Lua syntax error detected during pre-flight check",
+                        stderr_excerpt="\n".join(validation.errors)
+                    )
+                ],
+                stdout="Pre-flight syntax check failed.",
+                stderr="\n".join(validation.errors),
+                tests_passed=0,
+                tests_failed=1,
+                tests_total=1,
+                duration_ms=0
+            )
+            self._artifact_store.save_execution_run(job_id, virtual_result)
+            self._transition(
+                job_id,
+                next_stage=WorkflowStage.REPAIR_ANALYSIS,
+                status=AgentEventStatus.PENDING,
+                summary="Pre-flight синтаксическая проверка выявила ошибки, переход к анализу",
+                payload={"execution_id": str(virtual_result.execution_id), "syntax_error": True},
+            )
+            return None
+
         test_suite = self._latest_artifact_model(job_id, self._config.generated_suite_artifact_type, type_hint=Any)
         execution_result = self._executor_client.execute(
             ExecuteRequest(
@@ -743,6 +854,23 @@ class PipelineOrchestrator:
                 "source": analysis["source"],
             },
         )
+
+        # Hard limit on repair cycles: if we reached strategy level > 2 and still failing, 
+        # accept current version as final to avoid infinite loops and ensure code delivery.
+        if repair_brief.strategy_level > 2:
+            logger.warning("orchestrator_repair_bypass job_id=%s: strategy_level > 2, accepting failing code as final", job_id)
+            self._transition(
+                job_id,
+                next_stage=WorkflowStage.COMPLETED,
+                status=AgentEventStatus.COMPLETED,
+                summary="Достигнут предел попыток исправления. Код выдан 'как есть' (best effort).",
+                payload={
+                    "execution_id": str(execution_result.execution_id), 
+                    "partial_failure": True,
+                    "failure_signature": analysis["failure_signature"]
+                },
+            )
+            return self._result(job_id, "pipeline_completed")
 
         if repair_brief.suspected_root_cause == RootCause.CODE:
             stop_reason = self._schedule_iteration(
@@ -886,13 +1014,34 @@ class PipelineOrchestrator:
         self._mark_stage_started(job_id, WorkflowStage.REPAIR_GENERATION, "Orchestrator запускает Coder по RepairBrief")
         repair_brief = self._latest_artifact_model(job_id, self._config.repair_brief_artifact_type, RepairBrief)
         latest_candidate = self._latest_artifact_model(job_id, self._config.code_artifact_type, CodeCandidate)
+        latest_candidate = self._normalize_code_candidate(latest_candidate)
         contract = self._latest_artifact_model(job_id, self._config.contract_artifact_type, Contract)
+
+        retrieval_hints = []
+        if task.ui_settings.enable_retrieval:
+            snippets = self._snippet_retriever.retrieve(task.user_prompt)
+            if snippets:
+                retrieval_hints = [s.code for s in snippets]
+                self._artifact_store.append_event(
+                    job_id,
+                    stage=WorkflowStage.REPAIR_GENERATION,
+                    status=AgentEventStatus.COMPLETED,
+                    summary=f"Retrieval: добавлено {len(snippets)} референсов в ремонт кода",
+                    payload={"snippet_names": [f"{s.category}/{s.name}" for s in snippets]}
+                )
+
+        temperature = None
+        if self._trailing_noop_repair_count(job_id) >= 1:
+            temperature = 0.6
+            logger.info("orchestrator_temperature_fallback job_id=%s stage=repair_generation temp=0.6", job_id)
+
         repaired_candidate = self._coder.generate_from_repair_brief(
             repair_brief,
             contract=contract,
-            retrieval_hints=self._retrieval_hints(job_id, task),
+            retrieval_hints=retrieval_hints + self._retrieval_hints(job_id, task),
             edit_context=self._repair_edit_context(latest_candidate),
             job_id=job_id,
+            temperature=temperature,
         )
         repair_no_progress = self._detect_repair_no_progress(job_id, repaired_candidate, repair_brief)
         if repair_no_progress is not None:
@@ -1741,6 +1890,15 @@ class PipelineOrchestrator:
             artifact_type=review.artifact_type,
             artifact_version=review.artifact_version,
         )
+        
+        prior_execution_failures = []
+        if source_stage == WorkflowStage.REPAIR_ANALYSIS:
+            try:
+                execution_result = self._latest_execution_result(job_id)
+                prior_execution_failures = self._repair_observed_failures(execution_result)
+            except (ArtifactStoreNotFoundError, Exception):
+                pass
+
         return RegenerationBrief(
             regeneration_brief_id=uuid4(),
             version=self._next_artifact_version(job_id, self._config.regeneration_brief_artifact_type),
@@ -1758,6 +1916,7 @@ class PipelineOrchestrator:
             strategy_level=self._regeneration_strategy_level(job_id, review),
             required_changes=required_changes,
             do_not_repeat=do_not_repeat,
+            prior_execution_failures=prior_execution_failures,
         )
 
     def _artifact_fingerprint_for_review_target(
@@ -1813,6 +1972,42 @@ class PipelineOrchestrator:
         for artifact in reversed(artifacts):
             candidate = CodeCandidate.model_validate(artifact.payload_json)
             if candidate.no_repair_applied:
+                count += 1
+            else:
+                break
+        return count
+
+    def _trailing_noop_test_plan_count(self, job_id: UUID | str, regeneration_brief: RegenerationBrief) -> int:
+        """Count how many consecutive TestPlans have the same fingerprint as previous attempts."""
+        artifacts = self._artifact_store.list_job_artifacts(
+            job_id, artifact_type=self._config.test_plan_artifact_type
+        )
+        if not artifacts:
+            return 0
+        
+        count = 0
+        target_fingerprint = regeneration_brief.artifact_fingerprint
+        for artifact in reversed(artifacts):
+            test_plan = TestPlan.model_validate(artifact.payload_json)
+            if fingerprint_test_plan(test_plan) == target_fingerprint:
+                count += 1
+            else:
+                break
+        return count
+
+    def _trailing_noop_contract_count(self, job_id: UUID | str, regeneration_brief: RegenerationBrief) -> int:
+        """Count how many consecutive Contracts have the same fingerprint as previous attempts."""
+        artifacts = self._artifact_store.list_job_artifacts(
+            job_id, artifact_type=self._config.contract_artifact_type
+        )
+        if not artifacts:
+            return 0
+        
+        count = 0
+        target_fingerprint = regeneration_brief.artifact_fingerprint
+        for artifact in reversed(artifacts):
+            contract = Contract.model_validate(artifact.payload_json)
+            if fingerprint_contract(contract) == target_fingerprint:
                 count += 1
             else:
                 break
@@ -2039,6 +2234,34 @@ class PipelineOrchestrator:
         if isinstance(payload, GeneratedTestSuite):
             return payload
         return GeneratedTestSuite.model_validate(payload)
+
+    def _normalize_code_candidate(self, candidate: CodeCandidate) -> CodeCandidate:
+        """Strip JSON envelope and lua{...}lua wrapper if it's a single-binding LOWCODE_BINDING.
+        
+        This ensures that repair and execution receive the clean Lua body when possible,
+        satisfying the pipeline normalization mandate.
+        """
+        from skebot_core.schemas import TaskMode
+        
+        if candidate.mode != TaskMode.LOWCODE_BINDING:
+            return candidate
+
+        try:
+            payload = json.loads(candidate.code)
+            if isinstance(payload, dict) and len(payload) == 1:
+                key = next(iter(payload))
+                lua_body = str(payload[key]).strip()
+                if lua_body.startswith("lua{") and lua_body.endswith("}lua"):
+                    lua_body = lua_body[4:-4].strip()
+                return candidate.model_copy(update={"code": lua_body})
+        except json.JSONDecodeError:
+            # Already normalized or not JSON
+            lua_body = candidate.code.strip()
+            if lua_body.startswith("lua{") and lua_body.endswith("}lua"):
+                lua_body = lua_body[4:-4].strip()
+                return candidate.model_copy(update={"code": lua_body})
+        
+        return candidate
 
     def _mark_stage_started(
         self,

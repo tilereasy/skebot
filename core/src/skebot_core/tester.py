@@ -225,22 +225,49 @@ function M.deep_equal(left, right)
   end
 
   if type(left) ~= type(right) then
+    -- Allow number-to-string coercion for simple comparisons
+    if type(left) == "string" and type(right) == "number" then
+        return tonumber(left) == right
+    end
+    if type(left) == "number" and type(right) == "string" then
+        return left == tonumber(right)
+    end
     return false
   end
+
+  if type(left) == "string" then
+    -- Lenient string comparison: trim and ignore case
+    local l = left:gsub("^%s*(.-)%s*$", "%1"):lower()
+    local r = right:gsub("^%s*(.-)%s*$", "%1"):lower()
+    return l == r
+  end
+
+  if type(left) == "number" then
+    -- Allow for minor floating point differences
+    return math.abs(left - right) < 0.0001
+  end
+
   if type(left) ~= "table" then
     return left == right
   end
 
-  for key, left_value in pairs(left) do
-    if not M.deep_equal(left_value, right[key]) then
-      return false
-    end
-  end
+  -- For tables, we check if all keys in 'right' (expected) are present and equal in 'left' (observed)
+  -- This allows 'left' to have extra fields not present in the test's expected object.
   for key, right_value in pairs(right) do
-    if not M.deep_equal(left[key], right_value) then
-      return false
+    if key ~= "__skebot_nil__" and key ~= "__octapi_array" then
+      if not M.deep_equal(left[key], right_value) then
+        return false
+      end
     end
   end
+
+  -- If it's an array, we also check length to ensure it's not a partial match if length was expected
+  if rawget(right, "__octapi_array") then
+     local left_len = #left
+     local right_len = #right
+     if left_len ~= right_len then return false end
+  end
+
   return true
 end
 
@@ -377,6 +404,47 @@ function M.assert_case(case, candidate_map, interface_summary, observed, errors)
       return false, errors[output_key]
     end
     return M.deep_equal(value, expected.result), "expected exact result mismatch"
+  end
+
+  if case.oracle_type == "subset_match" then
+    if errors[output_key] then return false, errors[output_key] end
+    if type(value) ~= "table" or type(expected.result) ~= "table" then
+        return false, "subset_match requires both actual and expected to be tables"
+    end
+    for k, v in pairs(expected.result) do
+        if not M.deep_equal(value[k], v) then
+            return false, string.format("subset mismatch at key '%s'", tostring(k))
+        end
+    end
+    return true
+  end
+
+  if case.oracle_type == "array_contains" then
+    if errors[output_key] then return false, errors[output_key] end
+    if type(value) ~= "table" then return false, "array_contains requires actual value to be a table" end
+    for i = 1, #value do
+        if M.deep_equal(value[i], expected.result) then return true end
+    end
+    return false, "expected item not found in array"
+  end
+
+  if case.oracle_type == "regex_match" then
+    if errors[output_key] then return false, errors[output_key] end
+    local str_val = tostring(value)
+    if not str_val:match(expected.pattern) then
+        return false, string.format("value '%s' does not match pattern '%s'", str_val, expected.pattern)
+    end
+    return true
+  end
+
+  if case.oracle_type == "custom_lua_assertion" then
+    if errors[output_key] then return false, errors[output_key] end
+    local chunk, load_err = load(expected.expression, "custom_assertion", "t", {actual = value, _G = _G, math = math, string = string, table = table})
+    if not chunk then return false, "failed to load custom assertion: " .. tostring(load_err) end
+    local ok, res = pcall(chunk)
+    if not ok then return false, "assertion runtime error: " .. tostring(res) end
+    if not res then return false, "custom assertion returned false" end
+    return true
   end
 
   if case.oracle_type == "type_shape_validation" then

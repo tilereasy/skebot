@@ -204,22 +204,44 @@ function runCode(){
   btns.forEach(b=>{if(b){b.classList.add('running');b.innerHTML=spin;}});
   setOutput('<span class="out-dim">▶ Запуск...</span>');
 
+  // Рекурсивный сериализатор JS -> Lua
+  const jsToLua = (val) => {
+    if (val === null || val === undefined) return 'nil';
+    if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+    if (typeof val === 'string') {
+      return `"${val.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r')}"`;
+    }
+    if (Array.isArray(val)) {
+      return '{' + val.map(jsToLua).join(',') + '}';
+    }
+    if (typeof val === 'object') {
+      const entries = Object.entries(val).map(([k, v]) => `["${k}"] = ${jsToLua(v)}`);
+      return '{' + entries.join(',') + '}';
+    }
+    return 'nil';
+  };
+
   setTimeout(()=>{
     const prints=[];let retVal,err=false;
     try{
       if(!fengariReady)throw new Error('Интерпретатор ещё не готов');
       const{lua,lauxlib,lualib,to_luastring,to_jsstring}=fengari;
       const L=lauxlib.luaL_newstate();lualib.luaL_openlibs(L);
-      const ctx=getCtx(),wf=ctx.wf||{},vars=wf.vars||{},init=wf.initVariables||{};
-      const inj=(obj,pf)=>Object.entries(obj).map(([k,v])=>{
-        const key=`${pf}["${k}"]`;
-        if(Array.isArray(v))return`${key}={${v.map(i=>typeof i==='string'?`"${i.replace(/\\/g,'\\\\').replace(/"/g,'\\"')}"`:i===null?'nil':String(i)).join(',')}}`;
-        if(v!==null&&typeof v==='object')return`${key}={}`;
-        if(v===null)return`${key}=nil`;
-        if(typeof v==='string')return`${key}="${v.replace(/\\/g,'\\\\').replace(/"/g,'\\"')}"`;
-        return`${key}=${v}`;
-      }).join('\n');
-      const setup=`wf={}\nwf.vars={}\nwf.initVariables={}\n${inj(vars,'wf.vars')}\n${inj(init,'wf.initVariables')}\n_utils={array={new=function()return{}end,markAsArray=function(t)return t end}}\n`;
+      
+      const ctx=getCtx();
+      const wf = ctx.wf || {};
+      const vars = wf.vars || {};
+      const init = wf.initVariables || {};
+      const state = wf.state || {};
+
+      const setup = [
+        'wf = { vars = {}, initVariables = {}, state = {} }',
+        `wf.vars = ${jsToLua(vars)}`,
+        `wf.initVariables = ${jsToLua(init)}`,
+        `wf.state = ${jsToLua(state)}`,
+        '_utils = { array = { new = function() return {} end, markAsArray = function(t) return t end } }'
+      ].join('\n');
+
       lua.lua_pushcfunction(L,(L)=>{
         const n=lua.lua_gettop(L);const parts=[];
         for(let i=1;i<=n;i++){const t=lua.lua_type(L,i);if(t===lua.LUA_TSTRING)parts.push(to_jsstring(lua.lua_tostring(L,i)));else if(t===lua.LUA_TNUMBER)parts.push(String(lua.lua_tonumber(L,i)));else if(t===lua.LUA_TBOOLEAN)parts.push(lua.lua_toboolean(L,i)?'true':'false');else parts.push('nil');}
@@ -474,7 +496,7 @@ document.getElementById('volSlider').addEventListener('input', e => {
 window.abortCtrl=null;
 window.activeJobId=null;
 window.pollingInterval=null;
-window._advancedMode=false;
+window._advancedMode=true;
 const API_BASE="http://localhost:8000";
 
 function syncAdvancedMode(on){
@@ -560,11 +582,29 @@ function applyPipelineCode(rawCode){
       // Lua-поле: берём первое значение и снимаем lua{...}lua
       const vals=Object.values(parsed);
       if(vals.length>0){
-        const v=String(vals[0]).trim();
-        luaBody=v.startsWith('lua{')&&v.endsWith('}lua')?v.slice(4,-4).trim():v;
+        luaBody=String(vals[0]).trim();
       }
     }
   }catch(e){}
+
+  // Очистка кода от маркёров markdown и lua
+  luaBody = luaBody
+    .replace(/^```(?:lua)?\n?/i, '')  // Удалить ```lua в начале
+    .replace(/\n?```$/i, '')          // Удалить ``` в конце
+    .trim();
+  
+  // Дополнительная очистка если LLM выдала "lua\nlocal..."
+  if (luaBody.toLowerCase().startsWith('lua\n')) {
+    luaBody = luaBody.substring(4).trim();
+  } else if (luaBody.toLowerCase().startsWith('lua ')) {
+    luaBody = luaBody.substring(4).trim();
+  }
+
+  // Снятие обёртки lua{...}lua если она осталась
+  if (luaBody.startsWith('lua{') && luaBody.endsWith('}lua')) {
+    luaBody = luaBody.slice(4, -4).trim();
+  }
+
   if(!parsedOk){
     // Если не JSON — fallback: wrap в lua{} для JSON-поля
     const lb=luaBody.replace(/\n/g,'\\n').replace(/"/g,'\\"');
@@ -604,16 +644,10 @@ async function pollJobEvents(jobId){
 // Обновить поле "Действия агента"
 function updateAgentActions(events){
   console.log('updateAgentActions called with',events.length,'events');
-  const container=document.getElementById('deepPane');
-  if(!container){
-    console.warn('deepPane not found');
-    return;
-  }
-  const contentArea=container.querySelector('.output-area');
-  if(!contentArea){
-    console.warn('output-area not found in deepPane');
-    return;
-  }
+  const deepPane=document.getElementById('deepPane');
+  const deepContent2=document.getElementById('deepContent2');
+  
+  const contentArea = deepPane ? deepPane.querySelector('.output-area') : null;
 
   const html=events.map(e=>{
     const stage=e.stage||'unknown';
@@ -631,7 +665,8 @@ function updateAgentActions(events){
     </div>`;
   }).join('');
 
-  contentArea.innerHTML=html||'<span class="out-dim">-- ожидание действий агента...</span>';
+  if(contentArea) contentArea.innerHTML=html||'<span class="out-dim">-- ожидание действий агента...</span>';
+  if(deepContent2) deepContent2.innerHTML=html||'<span class="out-dim">-- ожидание действий агента...</span>';
 }
 
 // Получить результат job через /jobs/{job_id}/history
@@ -640,13 +675,17 @@ async function fetchJobResult(jobId){
     const res=await fetch(`${API_BASE}/jobs/${jobId}/history`);
     if(!res.ok)return null;
     const data=await res.json();
-    // Извлекаем код из артефактов
+    // Извлекаем код и suggestions из артефактов
     let code=null;
+    let suggestions=[];
     if(data.artifacts){
       for(const artifact of data.artifacts){
         if(artifact.artifact_type==='code_candidate'&&artifact.payload_json){
           code=artifact.payload_json.code||null;
-          break;
+        }
+        if(artifact.artifact_type==='user_suggestions'&&artifact.payload_json){
+          const s = artifact.payload_json;
+          suggestions = (s.suggestions || []).concat(s.questions || []);
         }
       }
     }
@@ -672,6 +711,7 @@ async function fetchJobResult(jobId){
       status:status,
       current_stage:data.job?.current_stage,
       code:code,
+      suggestions:suggestions,
       completed:completed,
       lint_warn:lint_warn,
       waiting_clarification:status==='waiting_user_clarification',
@@ -719,7 +759,7 @@ async function submitClarification(jobId,clarId,count,containerId){
       if(result&&result.completed){
         stopPolling();
         if(result.code){
-          processingDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(result.status)}</span>`;
+          processingDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span>`;
           applyPipelineCode(result.code);
         }else{
           processingDiv.innerHTML=`<span style="color:#f87171">Завершено без кода</span><br><span class="out-dim">${esc(result.status)}</span>`;
@@ -747,6 +787,37 @@ function stopPolling(){
     window.pollingInterval=null;
   }
   window.activeJobId=null;
+}
+
+function applySuggestion(text) {
+  const inp = document.getElementById('chatInput');
+  const chatView = document.getElementById('chatView');
+  const isSecondChat = chatView && chatView.offsetParent === null;
+  
+  const targetInp = isSecondChat ? document.getElementById('chatInput2') : document.getElementById('chatInput');
+  if (targetInp) {
+    targetInp.value = "Примени улучшение: " + text;
+    if (isSecondChat) sendMsg2(); else sendMsg();
+  }
+}
+
+function renderSuggestions(suggestions) {
+  if (!suggestions || suggestions.length === 0) return '';
+  return `<div class="suggestions-block" style="margin-top:12px;padding:10px;background:var(--bg3);border-radius:var(--radius);border-left:3px solid var(--accent);">
+    <div style="font-weight:600;font-size:11px;color:var(--accent);margin-bottom:8px;text-transform:uppercase;letter-spacing:0.5px;">Меры по улучшению (кликните для применения):</div>
+    <div style="display:flex;flex-direction:column;gap:6px;">
+      ${suggestions.map(s => {
+        const safeText = esc(s).replace(/'/g, "\\'");
+        return `<div class="suggestion-item" 
+             onclick="applySuggestion('${safeText}')" 
+             style="font-size:12px;color:var(--text);background:var(--bg2);padding:8px 10px;border-radius:10px;cursor:pointer;border:1px solid var(--border);transition:all 0.2s;line-height:1.4;"
+             onmouseover="this.style.borderColor='var(--accent)';this.style.background='var(--bg4)'"
+             onmouseout="this.style.borderColor='var(--border)';this.style.background='var(--bg2)'">
+          ${esc(s)}
+        </div>`;
+      }).join('')}
+    </div>
+  </div>`;
 }
 
 async function sendMsg(){
@@ -788,7 +859,8 @@ async function sendMsg(){
 
       // Если код сразу есть в ответе - показываем сразу
       if(data.code){
-        aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(data.status)}</span>`;
+        const suggestionHtml = renderSuggestions(data.suggestions);
+        aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span>${suggestionHtml}`;
         applyPipelineCode(data.code);
         aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;stop.style.display='none';
         return;
@@ -799,11 +871,13 @@ async function sendMsg(){
       // Переключаемся на вкладку "Действия агента" и показываем сообщение
       switchOutputTab('deep');
       const deepPane=document.getElementById('deepPane');
+      const deepContent2=document.getElementById('deepContent2');
       if(deepPane){
         const contentArea=deepPane.querySelector('.output-area');
-        if(contentArea){
-          contentArea.innerHTML=`<span class="out-dim">-- запущена задача ${esc(data.job_id)}, ожидание events...</span>`;
-        }
+        if(contentArea) contentArea.innerHTML=`<span class="out-dim">-- запущена задача ${esc(data.job_id)}, ожидание events...</span>`;
+      }
+      if(deepContent2){
+        deepContent2.innerHTML=`<span class="out-dim">-- запущена задача ${esc(data.job_id)}, ожидание events...</span>`;
       }
 
       // Запускаем поллинг events через /jobs/{job_id}/history
@@ -814,12 +888,14 @@ async function sendMsg(){
         const result=await fetchJobResult(data.job_id);
         if(result&&result.completed){
           stopPolling();
+          const suggestionHtml = renderSuggestions(result.suggestions);
+
           if(result.code){
             const lintMsg=result.lint_warn?'<br><span style="color:#fbbf24;font-size:10px">⚠ линтер не прошёл, код возвращён как есть</span>':'';
-            aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(result.status)}</span>${lintMsg}`;
+            aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span>${lintMsg}${suggestionHtml}`;
             applyPipelineCode(result.code);
           }else{
-            aiDiv.innerHTML=`<span style="color:#f87171">Задача завершена без кода</span><br><span class="out-dim">${esc(result.status)}</span>`;
+            aiDiv.innerHTML=`<span style="color:#f87171">Задача завершена без кода</span><br><span class="out-dim">${esc(result.status)}</span>${suggestionHtml}`;
           }
           aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;stop.style.display='none';
         }else if(result&&result.waiting_clarification&&result.clarifications.length>0){
@@ -882,7 +958,8 @@ async function sendMsg2(){
 
       // Если код сразу есть в ответе - показываем сразу
       if(data.code){
-        aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(data.status)}</span>`;
+        const suggestionHtml = renderSuggestions(data.suggestions);
+        aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span>${suggestionHtml}`;
         applyPipelineCode(data.code);
         aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;stop.style.display='none';
         return;
@@ -893,11 +970,13 @@ async function sendMsg2(){
       // Переключаемся на вкладку "Действия агента" и показываем сообщение
       switchOutputTab('deep');
       const deepPane=document.getElementById('deepPane');
+      const deepContent2=document.getElementById('deepContent2');
       if(deepPane){
         const contentArea=deepPane.querySelector('.output-area');
-        if(contentArea){
-          contentArea.innerHTML=`<span class="out-dim">-- запущена задача ${esc(data.job_id)}, ожидание events...</span>`;
-        }
+        if(contentArea) contentArea.innerHTML=`<span class="out-dim">-- запущена задача ${esc(data.job_id)}, ожидание events...</span>`;
+      }
+      if(deepContent2){
+        deepContent2.innerHTML=`<span class="out-dim">-- запущена задача ${esc(data.job_id)}, ожидание events...</span>`;
       }
 
       // Запускаем поллинг events через /jobs/{job_id}/history
@@ -908,12 +987,14 @@ async function sendMsg2(){
         const result=await fetchJobResult(data.job_id);
         if(result&&result.completed){
           stopPolling();
+          const suggestionHtml = renderSuggestions(result.suggestions);
+
           if(result.code){
             const lintMsg=result.lint_warn?'<br><span style="color:#fbbf24;font-size:10px">⚠ линтер не прошёл, код возвращён как есть</span>':'';
-            aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span><br><span class="out-dim">${esc(result.status)}</span>${lintMsg}`;
+            aiDiv.innerHTML=`<span style="color:#34d399">Задача завершена</span>${lintMsg}${suggestionHtml}`;
             applyPipelineCode(result.code);
           }else{
-            aiDiv.innerHTML=`<span style="color:#f87171">Задача завершена без кода</span><br><span class="out-dim">${esc(result.status)}</span>`;
+            aiDiv.innerHTML=`<span style="color:#f87171">Задача завершена без кода</span><br><span class="out-dim">${esc(result.status)}</span>${suggestionHtml}`;
           }
           aiDiv.removeAttribute('id');inp.disabled=false;inp.focus();window.abortCtrl=null;
         }else if(result&&result.waiting_clarification&&result.clarifications.length>0){
@@ -943,6 +1024,7 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'&&window.abortCtrl)wi
 /* ══ INIT ══ */
 loadSettings();
 loadSnippets();
+syncAdvancedMode(true);
 document.getElementById('editorTabs').style.display='flex';
 document.getElementById('editorTabs').style.flexDirection='column';
 document.getElementById('editorTabs').style.height='100%';
@@ -961,6 +1043,7 @@ window.runCode=runCode;
 window.copyCode=copyCode;
 window.copyJson=copyJson;
 window.addComments=addComments;
+window.applySuggestion=applySuggestion;
 window.sendMsg=sendMsg;
 window.sendMsg2=sendMsg2;
 window.submitClarification=submitClarification;

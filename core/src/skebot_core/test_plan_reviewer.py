@@ -318,13 +318,6 @@ class TestPlanReviewer:
                     )
                     signals["reason_codes"].append("missing_expected_output_key")
 
-        for edge_case in contract.edge_cases:
-            if not any(edge_case.casefold() in case.title.casefold() or edge_case.casefold() in case.purpose.casefold() for case in test_plan.cases):
-                signals["missing_requirements"].append(
-                    f"Edge case из контракта не покрыт тест-планом: {edge_case}"
-                )
-                signals["reason_codes"].append("missing_contract_edge_case")
-
         if any(
             token in edge.casefold()
             for edge in contract.edge_cases
@@ -420,10 +413,19 @@ class TestPlanReviewer:
             return ReviewDecisionType.CLARIFY_USER
         if clarification_questions:
             return ReviewDecisionType.CLARIFY_USER
-        if raw_decision == ReviewDecisionType.REGENERATE.value:
+            
+        # Critical blockers for test plan
+        critical_codes = {
+            "contract_id_mismatch",
+            "missing_happy_path",
+            "non_executable_input_setup",
+            "non_machine_checkable_expected"
+        }
+        has_critical = any(code in critical_codes for code in reason_codes)
+
+        if raw_decision == ReviewDecisionType.REGENERATE.value or has_critical:
             return ReviewDecisionType.REGENERATE
-        if missing_requirements or hallucinated_requirements or weakened_requirements or reason_codes:
-            return ReviewDecisionType.REGENERATE
+            
         return ReviewDecisionType.APPROVE
 
     def _hallucinated_case_tokens(

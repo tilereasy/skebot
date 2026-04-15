@@ -53,10 +53,10 @@ class ExecutorConfig(BaseModel):
     workdir_root: str = "/app/data/executor-workdir"
     default_timeout_seconds: PositiveInt = 5
     default_memory_limit_mb: PositiveInt = 256
-    lua_binary: str = "lua5.5"
-    luac_binary: str = "luac5.5"
+    lua_binary: str = "lua"
+    luac_binary: str = "luac"
     luacheck_binary: str = "luacheck"
-    expected_lua_version_prefix: str = "Lua 5.5"
+    expected_lua_version_prefix: str = "Lua 5."
     keep_workdirs: bool = False
 
     @classmethod
@@ -285,17 +285,21 @@ class ExecutorService:
         if mode != ExecutionMode.LOWCODE_BINDING:
             raise ExecutionPreparationError(f"Unsupported execution mode: {mode}")
 
-        candidate_path = workdir / "candidate.json"
-        candidate_path.write_text(code_candidate.code, encoding="utf-8")
-
         try:
             payload = json.loads(code_candidate.code)
-        except json.JSONDecodeError as exc:
-            raise ExecutionPreparationError(f"lowcode_binding payload is not valid JSON: {exc}") from exc
+            if not isinstance(payload, dict):
+                raise ValueError("JSON payload must be an object")
+        except (json.JSONDecodeError, ValueError):
+            # Fallback for normalized code: wrap it back into JSON for the harness
+            if not code_candidate.interface_summary.output_binding_keys:
+                raise ExecutionPreparationError("lowcode_binding candidate missing output_binding_keys")
+            key = code_candidate.interface_summary.output_binding_keys[0]
+            # We don't need to add lua{...}lua here because we'll add it to the payload
+            # so that the next loop can strip it, OR we just handle it directly below.
+            payload = {key: code_candidate.code}
 
-        if not isinstance(payload, dict) or not payload:
-            raise ExecutionPreparationError("lowcode_binding payload must be a non-empty JSON object")
-
+        # Materialize candidate.json for the harness (it expects the wrapped format)
+        materialized_payload = {}
         bindings_dir = workdir / "bindings"
         bindings_dir.mkdir(parents=True, exist_ok=True)
         syntax_targets: list[tuple[str, Path]] = []
@@ -303,19 +307,30 @@ class ExecutorService:
         for binding_key, binding_value in payload.items():
             if not isinstance(binding_value, str):
                 raise ExecutionPreparationError(
-                    f"lowcode binding {binding_key!r} must be a string with lua{{...}}lua wrapper"
+                    f"lowcode binding {binding_key!r} must be a string"
                 )
-            match = LOWCODE_BLOCK_RE.match(binding_value)
-            if match is None:
-                raise ExecutionPreparationError(
-                    f"lowcode binding {binding_key!r} must use lua{{...}}lua wrapper"
-                )
+            
+            match = LOWCODE_BLOCK_RE.match(binding_value.strip())
+            if match:
+                code_body = match.group(1)
+                wrapped_value = binding_value
+            else:
+                code_body = binding_value.strip()
+                wrapped_value = f"lua{{{code_body}}}lua"
+            
+            materialized_payload[binding_key] = wrapped_value
             binding_path = bindings_dir / f"{self._slugify(binding_key)}.lua"
-            binding_path.write_text(match.group(1), encoding="utf-8")
+            binding_path.write_text(code_body, encoding="utf-8")
             syntax_targets.append((str(binding_key), binding_path))
 
+        candidate_json_path = workdir / "candidate.json"
+        candidate_json_path.write_text(
+            json.dumps(materialized_payload, ensure_ascii=False), 
+            encoding="utf-8"
+        )
+
         return PreparedCandidate(
-            entry_argument=candidate_path.name,
+            entry_argument=candidate_json_path.name,
             syntax_targets=syntax_targets,
         )
 
