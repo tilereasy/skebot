@@ -1,8 +1,10 @@
 from uuid import UUID, uuid4
 from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Request, BackgroundTasks
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing import Any
+import copy
+import json
 
 from lua_pipeline.router import _llm
 from skebot_core.schemas import (
@@ -16,27 +18,96 @@ from skebot_core.schemas import (
 
 router = APIRouter()
 
+MAX_CHAT_CODE_CHARS = 200_000
+MAX_CHAT_CONTEXT_BYTES = 256_000
+
 
 class ChatRequest(BaseModel):
-    message: str
-    code: str | None = None
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+
+    message: str = Field(min_length=1, max_length=20_000)
+    code: str | None = Field(default=None, max_length=MAX_CHAT_CODE_CHARS)
     wf_context: dict | None = None
     runtime_payload: dict | None = None
     fast_mode: bool = True
 
+    @model_validator(mode="after")
+    def validate_context_payload(self) -> "ChatRequest":
+        _validate_json_payload("wf_context", self.wf_context)
+        _validate_json_payload("runtime_payload", self.runtime_payload)
+        if _json_size_bytes(self.merged_runtime_payload()) > MAX_CHAT_CONTEXT_BYTES:
+            raise ValueError(f"merged runtime context must not exceed {MAX_CHAT_CONTEXT_BYTES} bytes")
+        return self
+
+    def normalized_code(self) -> str | None:
+        if self.code is None:
+            return None
+        return self.code if self.code.strip() else None
+
+    def merged_runtime_payload(self) -> dict[str, Any]:
+        return merge_chat_runtime_context(self.runtime_payload, self.wf_context)
+
+
+def _validate_json_payload(label: str, payload: dict | None) -> None:
+    if payload is None:
+        return
+    try:
+        json.dumps(payload, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be JSON-serializable") from exc
+
+
+def _json_size_bytes(payload: dict[str, Any]) -> int:
+    return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = _deep_merge_dicts(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def merge_chat_runtime_context(
+    runtime_payload: dict | None,
+    wf_context: dict | None,
+) -> dict[str, Any]:
+    """Build TaskContext.runtime_payload from chat inputs.
+
+    runtime_payload is the full low-code runtime snapshot. wf_context is a
+    convenience alias for the snapshot's "wf" object and is merged into it.
+    """
+    merged: dict[str, Any] = copy.deepcopy(runtime_payload) if runtime_payload is not None else {}
+    if wf_context is not None:
+        wf_payload = merged.get("wf")
+        if isinstance(wf_payload, dict):
+            merged["wf"] = _deep_merge_dicts(wf_context, wf_payload)
+        else:
+            merged["wf"] = copy.deepcopy(wf_context)
+    return merged or {"wf": {"vars": {}}}
+
 
 def create_task_envelope_from_chat(
-    message: str, runtime_payload: dict | None = None, fast_mode: bool = True
+    message: str,
+    *,
+    code: str | None = None,
+    wf_context: dict | None = None,
+    runtime_payload: dict | None = None,
+    fast_mode: bool = True,
 ) -> TaskEnvelope:
     """Создает TaskEnvelope из чат-сообщения пользователя."""
     task_id = uuid4()
     session_id = uuid4()
     now = datetime.now(timezone.utc)
+    merged_runtime_payload = merge_chat_runtime_context(runtime_payload, wf_context)
 
     # Формируем контекст с runtime_payload
     context = TaskContext(
-        existing_code=None,
-        runtime_payload=runtime_payload or {},
+        existing_code=code if code and code.strip() else None,
+        runtime_payload=merged_runtime_payload,
         files=[],
         clarification_history=[],
     )
@@ -91,6 +162,8 @@ async def chat(req: ChatRequest, request: Request, background_tasks: BackgroundT
     # Создаем TaskEnvelope с runtime_payload из контекста
     task_envelope = create_task_envelope_from_chat(
         message=req.message,
+        code=req.normalized_code(),
+        wf_context=req.wf_context,
         runtime_payload=req.runtime_payload,
         fast_mode=req.fast_mode,
     )
