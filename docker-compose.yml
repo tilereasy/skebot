@@ -17,7 +17,10 @@ x-core-service: &core-service
     EXECUTOR_SERVICE_URL: http://executor:8001
     EXECUTOR_LUA_BINARY: ${SKEBOT_EXECUTOR_LUA_BINARY:-lua5.5}
     EXECUTOR_LUAC_BINARY: ${SKEBOT_EXECUTOR_LUAC_BINARY:-luac5.5}
+    EXECUTOR_LUACHECK_BINARY: ${SKEBOT_EXECUTOR_LUACHECK_BINARY:-luacheck}
     EXECUTOR_EXPECTED_LUA_VERSION: ${SKEBOT_EXECUTOR_EXPECTED_LUA_VERSION:-Lua 5.5}
+    EXECUTOR_REQUIRE_LUACHECK: ${SKEBOT_EXECUTOR_REQUIRE_LUACHECK:-true}
+    LUA_PATH: ${SKEBOT_LUA_PATH:-/app/src/lua_library/snippets/?.lua;/app/src/lua_library/snippets/?/?.lua;;}
   volumes:
     - skebot-core-data:/app/data
   depends_on:
@@ -63,6 +66,21 @@ services:
     <<: *core-service
     image: skebot-executor:dev
     command: ["uvicorn", "executor.main:app", "--host", "0.0.0.0", "--port", "8001"]
+
+  lua-smoke:
+    <<: *core-service
+    image: skebot-executor:dev
+    profiles: ["smoke"]
+    depends_on: []
+    command:
+      - sh
+      - -ec
+      - |
+        lua5.5 -v
+        luac5.5 -v
+        luacheck --version
+        lua5.5 -e 'local last = require("arrays.last_element"); assert(last({"first", "last"}) == "last"); print("lua require arrays.last_element ok")'
+        python -c 'from lua_library import SnippetLibrary; lib = SnippetLibrary(); hits = lib.search("last element", 1); assert hits and hits[0].code; print("python SnippetLibrary ok:", f"{hits[0].category}/{hits[0].name}")'
 
   frontend:
     build:

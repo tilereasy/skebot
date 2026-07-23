@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import shutil
 import tempfile
 import unittest
@@ -86,12 +87,17 @@ class ExecutorServiceTest(unittest.TestCase):
         suite = Tester().build_test_suite(contract, test_plan, candidate.interface_summary)
         service = ExecutorService(config=self.config)
 
-        result = service.execute(
-            ExecuteRequest(
-                code_candidate=candidate,
-                test_suite=suite,
+        previous_lua_path = os.environ.pop("LUA_PATH", None)
+        try:
+            result = service.execute(
+                ExecuteRequest(
+                    code_candidate=candidate,
+                    test_suite=suite,
+                )
             )
-        )
+        finally:
+            if previous_lua_path is not None:
+                os.environ["LUA_PATH"] = previous_lua_path
 
         self.assertEqual(result.status, ExecutionStatus.PASSED)
         self.assertEqual(result.tests_total, 2)
@@ -103,6 +109,20 @@ class ExecutorServiceTest(unittest.TestCase):
         log = self._invocation_log.read_text(encoding="utf-8")
         self.assertIn("lua5.5", log)
         self.assertIn("luac5.5", log)
+        self.assertIn("LUA_PATH=/app/src/lua_library/snippets/?.lua;/app/src/lua_library/snippets/?/?.lua;;", log)
+        self.assertNotIn("/core/src/lua_library/snippets", log)
+
+    def test_missing_luacheck_is_strict_only_when_required(self) -> None:
+        degraded = ExecutorService(
+            config=self.config.model_copy(update={"luacheck_binary": "/missing/luacheck", "require_luacheck": False})
+        )
+        degraded.validate_runtime()
+
+        strict = ExecutorService(
+            config=self.config.model_copy(update={"luacheck_binary": "/missing/luacheck", "require_luacheck": True})
+        )
+        with self.assertRaises(ExecutionPreparationError):
+            strict.validate_runtime()
 
     def test_lowcode_binding_reports_runtime_errors_for_invalid_lua(self) -> None:
         contract = make_contract()
@@ -418,6 +438,7 @@ class ExecutorServiceTest(unittest.TestCase):
                     "    raise SystemExit(0)",
                     "with open(LOG_PATH, 'a', encoding='utf-8') as handle:",
                     "    handle.write(BINARY_NAME + ' ' + ' '.join(sys.argv[1:]) + '\\n')",
+                    "    handle.write('LUA_PATH=' + os.environ.get('LUA_PATH', '') + '\\n')",
                     "os.execv(REAL_BINARY, [REAL_BINARY, *sys.argv[1:]])",
                 ]
             )

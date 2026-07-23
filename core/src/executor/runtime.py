@@ -40,6 +40,7 @@ SUMMARY_RE = re.compile(r"SUMMARY\s+passed=(\d+)\s+failed=(\d+)\s+total=(\d+)")
 PASS_RE = re.compile(r"^PASS\s+(\S+)\b")
 FAIL_RE = re.compile(r"^FAIL\s+(\S+)\s+(.*)$")
 CASE_ID_RE = re.compile(r'\["case_id"\]\s*=\s*"([^"]+)"')
+DEFAULT_LUA_PATH = "/app/src/lua_library/snippets/?.lua;/app/src/lua_library/snippets/?/?.lua;;"
 
 
 class ExecutionMode(StrEnum):
@@ -57,6 +58,7 @@ class ExecutorConfig(BaseModel):
     luac_binary: str = "luac"
     luacheck_binary: str = "luacheck"
     expected_lua_version_prefix: str = "Lua 5."
+    require_luacheck: bool = False
     keep_workdirs: bool = False
 
     @classmethod
@@ -78,6 +80,7 @@ class ExecutorConfig(BaseModel):
                 "EXECUTOR_EXPECTED_LUA_VERSION",
                 cls.model_fields["expected_lua_version_prefix"].default,
             ),
+            require_luacheck=_bool_from_env("EXECUTOR_REQUIRE_LUACHECK", cls.model_fields["require_luacheck"].default),
             keep_workdirs=_bool_from_env("EXECUTOR_KEEP_WORKDIRS", cls.model_fields["keep_workdirs"].default),
         )
 
@@ -249,6 +252,15 @@ class ExecutorService:
                 "executor runtime mismatch: "
                 f"{Path(luac_binary).name} reported {luac_version!r}, expected prefix {expected_prefix!r}"
             )
+        luacheck_binary = self._resolve_optional_binary(self._config.luacheck_binary)
+        if luacheck_binary is None:
+            message = (
+                "executor runtime degraded: optional luacheck binary "
+                f"{self._config.luacheck_binary!r} is not available"
+            )
+            if self._config.require_luacheck:
+                raise ExecutionPreparationError(message)
+            logger.warning(message)
         self._runtime_validated = True
 
     def _create_workdir(self, job_id: UUID | None, execution_id: UUID) -> Path:
@@ -392,6 +404,7 @@ class ExecutorService:
             compiler_outcome = subprocess.run(
                 [compiler, "-p", str(target_path.name)],
                 cwd=target_path.parent,
+                env=self._lua_subprocess_env(),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -412,6 +425,7 @@ class ExecutorService:
                 checker_outcome = subprocess.run(
                     [checker, "--codes", "--no-color", str(target_path.name)],
                     cwd=target_path.parent,
+                    env=self._lua_subprocess_env(),
                     capture_output=True,
                     text=True,
                     check=False,
@@ -487,6 +501,11 @@ class ExecutorService:
             duration_ms=duration_ms,
         )
 
+    def _lua_subprocess_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["LUA_PATH"] = env.get("LUA_PATH") or DEFAULT_LUA_PATH
+        return env
+
     def _run_command(
         self,
         command: list[str],
@@ -496,12 +515,10 @@ class ExecutorService:
         memory_limit_mb: int,
     ) -> CommandOutcome:
         try:
-            env = os.environ.copy()
-            env["LUA_PATH"] = "/core/src/lua_library/snippets/?.lua;/core/src/lua_library/snippets/?/?.lua;;"
             completed = subprocess.run(
                 command,
                 cwd=cwd,
-                env=env,
+                env=self._lua_subprocess_env(),
                 capture_output=True,
                 text=True,
                 check=False,
