@@ -4,7 +4,7 @@ from fastapi import BackgroundTasks, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt
 from lua_pipeline.router import router as lua_router
 from skebot_core.app_factory import create_app
-from skebot_core.artifact_store import ArtifactStoreNotFoundError, SQLiteArtifactStore
+from skebot_core.artifact_store import ArtifactStoreNotFoundError, SQLiteArtifactStore, StoredJob
 from skebot_core.clarification_workflow import ClarificationAnswerSubmission, ClarificationWorkflow
 from skebot_core.coder import Coder
 from skebot_core.contract_builder import ContractBuilder
@@ -131,14 +131,27 @@ def _get_latest_artifact_model(job_id: UUID | str, artifact_type: str, model_typ
     return model_type.model_validate(artifacts[-1].payload_json)
 
 
-def _serialize_pipeline_result(result: OrchestrationResult) -> PipelineRunResponse:
+def _serialize_job_state(job: StoredJob) -> PipelineRunResponse:
     return PipelineRunResponse(
-        job_id=result.job_id,
-        status=result.status,
-        current_stage=result.current_stage,
-        iteration_count=result.iteration_count,
-        stop_reason=result.stop_reason,
+        job_id=job.id,
+        status=job.status,
+        current_stage=job.current_stage,
+        iteration_count=job.iteration_count,
+        stop_reason=job.stop_reason,
     )
+
+
+def _serialize_pipeline_result(result: OrchestrationResult) -> PipelineRunResponse:
+    try:
+        return _serialize_job_state(app.state.artifact_store.get_job(result.job_id))
+    except ArtifactStoreNotFoundError:
+        return PipelineRunResponse(
+            job_id=result.job_id,
+            status=result.status,
+            current_stage=result.current_stage,
+            iteration_count=result.iteration_count,
+            stop_reason=result.stop_reason,
+        )
 
 
 @app.post(
@@ -151,16 +164,17 @@ def _serialize_pipeline_result(result: OrchestrationResult) -> PipelineRunRespon
 async def generate_code(task: TaskEnvelope) -> CleanGenerateResponse:
     # Запускаем пайплайн и ждем завершения (или остановки на уточнение)
     result = app.state.orchestrator.start_job(task)
+    pipeline_state = _serialize_pipeline_result(result)
     
     # Извлекаем финальный код
-    candidate = _get_latest_artifact_model(result.job_id, "code_candidate", CodeCandidate)
+    candidate = _get_latest_artifact_model(pipeline_state.job_id, "code_candidate", CodeCandidate)
     
     # Генерируем предложения по улучшению на основе финального состояния
     suggestion_artifact = app.state.suggestion_generator.generate_for_job(
-        result.job_id,
-        status=result.status,
-        current_stage=result.current_stage,
-        stop_reason=result.stop_reason,
+        pipeline_state.job_id,
+        status=pipeline_state.status,
+        current_stage=pipeline_state.current_stage,
+        stop_reason=pipeline_state.stop_reason,
     )
     
     return CleanGenerateResponse(
@@ -197,13 +211,7 @@ async def run_job(task: TaskEnvelope, background_tasks: BackgroundTasks) -> Pipe
         str(job.id)
     )
 
-    return PipelineRunResponse(
-        job_id=job.id,
-        status=AgentEventStatus.PENDING,
-        current_stage=WorkflowStage.TASK_INTAKE,
-        iteration_count=0,
-        stop_reason="started",
-    )
+    return _serialize_job_state(job)
 
 
 @app.post("/jobs/{job_id}/resume", response_model=PipelineRunResponse)
@@ -228,13 +236,7 @@ async def resume_job(job_id: str, background_tasks: BackgroundTasks) -> Pipeline
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     
-    return PipelineRunResponse(
-        job_id=UUID(job_id),
-        status=AgentEventStatus.PENDING,
-        current_stage=job.current_stage,
-        iteration_count=job.iteration_count,
-        stop_reason="resumed",
-    )
+    return _serialize_job_state(job)
 
 
 @app.get("/jobs/{job_id}/history")

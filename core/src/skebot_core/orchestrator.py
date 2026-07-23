@@ -66,6 +66,14 @@ from skebot_core.tester import Tester
 
 logger = logging.getLogger(__name__)
 
+TERMINAL_JOB_STATUSES = {
+    AgentEventStatus.COMPLETED,
+    AgentEventStatus.FAILED,
+    AgentEventStatus.ABORTED,
+    AgentEventStatus.WAITING_USER_CLARIFICATION,
+    AgentEventStatus.WARNING,
+}
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -191,11 +199,11 @@ class PipelineOrchestrator:
             task = self._latest_task(job.id)
 
             if job.current_stage == WorkflowStage.COMPLETED:
-                return self._result(job.id, "pipeline_completed")
+                return self._result(job.id, job.stop_reason or "pipeline_completed")
             if job.current_stage == WorkflowStage.USER_CLARIFICATION:
-                return self._result(job.id, "waiting_user_clarification")
-            if job.status == AgentEventStatus.ABORTED:
-                return self._result(job.id, "aborted")
+                return self._result(job.id, job.stop_reason or "waiting_user_clarification")
+            if job.status in {AgentEventStatus.ABORTED, AgentEventStatus.FAILED, AgentEventStatus.WARNING}:
+                return self._result(job.id, job.stop_reason or job.status.value)
 
             try:
                 if job.current_stage in {WorkflowStage.TASK_INTAKE, WorkflowStage.CONTRACT_BUILD}:
@@ -243,12 +251,13 @@ class PipelineOrchestrator:
                     continue
             except Exception as exc:
                 self._handle_stage_exception(job.id, job.current_stage, exc)
-                raise
+                return self._result(job.id, "stage_exception")
 
             self._abort(
                 job.id,
                 stage=job.current_stage,
                 summary=f"Неизвестная стадия orchestrator: {job.current_stage.value}",
+                stop_reason="unknown_stage",
             )
             return self._result(job.id, "unknown_stage")
 
@@ -256,6 +265,7 @@ class PipelineOrchestrator:
             job_id,
             stage=self._artifact_store.get_job(job_id).current_stage,
             summary="Orchestrator превысил безопасный лимит шагов и был остановлен",
+            stop_reason="stage_step_limit_exceeded",
         )
         return self._result(job_id, "stage_step_limit_exceeded")
 
@@ -343,6 +353,14 @@ class PipelineOrchestrator:
             )
             return None
         if review.decision == ReviewDecisionType.CLARIFY_USER:
+            self._terminal_transition(
+                job_id,
+                stage=WorkflowStage.USER_CLARIFICATION,
+                status=AgentEventStatus.WAITING_USER_CLARIFICATION,
+                stop_reason="waiting_user_clarification",
+                summary=review.summary,
+                payload={"review_id": str(review.review_id), "contract_version": contract.version},
+            )
             return self._result(job_id, "waiting_user_clarification")
         if review.decision == ReviewDecisionType.REGENERATE:
             # Guard: if reviewer has produced the same rejection N times in a row,
@@ -398,7 +416,12 @@ class PipelineOrchestrator:
             if stop_reason is not None:
                 return self._result(job_id, stop_reason)
             return None
-        self._abort(job_id, stage=WorkflowStage.CONTRACT_REVIEW, summary=review.summary)
+        self._abort(
+            job_id,
+            stage=WorkflowStage.CONTRACT_REVIEW,
+            summary=review.summary,
+            stop_reason="review_aborted",
+        )
         return self._result(job_id, "review_aborted")
 
     def _run_test_plan_generation(self, job_id: UUID | str, task: TaskEnvelope) -> OrchestrationResult | None:
@@ -486,6 +509,14 @@ class PipelineOrchestrator:
             )
             return None
         if review.decision == ReviewDecisionType.CLARIFY_USER:
+            self._terminal_transition(
+                job_id,
+                stage=WorkflowStage.USER_CLARIFICATION,
+                status=AgentEventStatus.WAITING_USER_CLARIFICATION,
+                stop_reason="waiting_user_clarification",
+                summary=review.summary,
+                payload={"review_id": str(review.review_id), "test_plan_version": test_plan.version},
+            )
             return self._result(job_id, "waiting_user_clarification")
         if review.decision == ReviewDecisionType.REGENERATE:
             regeneration_brief = self._build_regeneration_brief(
@@ -525,7 +556,12 @@ class PipelineOrchestrator:
             if stop_reason is not None:
                 return self._result(job_id, stop_reason)
             return None
-        self._abort(job_id, stage=WorkflowStage.TEST_REVIEW, summary=review.summary)
+        self._abort(
+            job_id,
+            stage=WorkflowStage.TEST_REVIEW,
+            summary=review.summary,
+            stop_reason="review_aborted",
+        )
         return self._result(job_id, "review_aborted")
 
     def _run_code_generation(self, job_id: UUID | str, task: TaskEnvelope) -> None:
@@ -594,27 +630,13 @@ class PipelineOrchestrator:
         suite = self._tester.build_test_suite(contract, test_plan, code_candidate.interface_summary, job_id=job_id)
 
         if not task.ui_settings.auto_execute_tests:
-            self._artifact_store.update_job(
-                job_id,
-                status=AgentEventStatus.COMPLETED,
-                current_stage=WorkflowStage.TEST_GENERATION,
-            )
-            self._artifact_store.append_event(
+            self._terminal_transition(
                 job_id,
                 stage=WorkflowStage.TEST_GENERATION,
                 status=AgentEventStatus.COMPLETED,
+                stop_reason="auto_execute_tests_disabled",
                 summary="Тестовый suite собран, автоисполнение отключено",
                 payload={"test_suite_id": str(suite.test_suite_id), "version": suite.version},
-            )
-            job = self._artifact_store.get_job(job_id)
-            self._print_stage_trace(
-                event="stage_completed_without_execution",
-                job_id=job.id,
-                stage=WorkflowStage.TEST_GENERATION,
-                status=AgentEventStatus.COMPLETED,
-                iteration_count=job.iteration_count,
-                summary="Тестовый suite собран, автоисполнение отключено",
-                extra={"test_suite_id": str(suite.test_suite_id), "version": suite.version},
             )
             return self._result(job_id, "auto_execute_tests_disabled")
 
@@ -658,10 +680,11 @@ class PipelineOrchestrator:
             )
         )
         if execution_result.status == ExecutionStatus.PASSED:
-            self._transition(
+            self._terminal_transition(
                 job_id,
-                next_stage=WorkflowStage.COMPLETED,
+                stage=WorkflowStage.COMPLETED,
                 status=AgentEventStatus.COMPLETED,
+                stop_reason="pipeline_completed",
                 summary="[Быстрый режим] Линтер прошёл, код готов",
                 payload={"execution_id": str(execution_result.execution_id)},
             )
@@ -672,20 +695,22 @@ class PipelineOrchestrator:
             job_id, artifact_type=self._config.repair_brief_artifact_type
         )
         if len(repair_briefs) >= 3:
-            self._transition(
+            self._terminal_transition(
                 job_id,
-                next_stage=WorkflowStage.COMPLETED,
-                status=AgentEventStatus.COMPLETED,
+                stage=WorkflowStage.COMPLETED,
+                status=AgentEventStatus.WARNING,
+                stop_reason="fast_mode_lint_warn",
                 summary="[Быстрый режим] Достигнут лимит попыток исправления. Код возвращён с предупреждением о линтере.",
                 payload={"execution_id": str(execution_result.execution_id), "lint_warn": True},
             )
             return self._result(job_id, "fast_mode_lint_warn")
 
         if not task.ui_settings.auto_repair:
-            self._artifact_store.append_event(
+            self._terminal_transition(
                 job_id,
-                stage=WorkflowStage.EXECUTION,
-                status=AgentEventStatus.COMPLETED,
+                stage=WorkflowStage.COMPLETED,
+                status=AgentEventStatus.WARNING,
+                stop_reason="fast_mode_lint_warn",
                 summary="[Быстрый режим] Линтер не прошёл, автоисправление отключено",
                 payload={"execution_id": str(execution_result.execution_id), "lint_warn": True},
             )
@@ -712,7 +737,7 @@ class PipelineOrchestrator:
         if not validation.syntax_ok:
             logger.warning("orchestrator_preflight_syntax_error job_id=%s: syntax error detected, skipping execution", job_id)
             # Create a virtual ExecutionResult for the repair analyzer
-            from skebot_core.schemas import ExecutionResult, ExecutionStatus, RuntimeErrorEntry
+            from skebot_core.schemas import ExecutionResult, RuntimeErrorEntry
             
             # We need a test_suite_id for the virtual result
             try:
@@ -760,36 +785,28 @@ class PipelineOrchestrator:
             )
         )
         if execution_result.status == ExecutionStatus.PASSED:
-            self._transition(
+            self._terminal_transition(
                 job_id,
-                next_stage=WorkflowStage.COMPLETED,
+                stage=WorkflowStage.COMPLETED,
                 status=AgentEventStatus.COMPLETED,
+                stop_reason="pipeline_completed",
                 summary="Все тесты прошли, pipeline завершен успешно",
                 payload={"execution_id": str(execution_result.execution_id)},
             )
             return self._result(job_id, "pipeline_completed")
         if not task.ui_settings.auto_repair:
             failure_signature = self._repair_failure_signature(execution_result)
-            self._artifact_store.append_event(
+            self._terminal_transition(
                 job_id,
                 stage=WorkflowStage.EXECUTION,
                 status=AgentEventStatus.FAILED,
+                stop_reason="auto_repair_disabled",
                 summary="Тесты упали, автоисправление отключено",
                 payload={
                     "execution_id": str(execution_result.execution_id),
                     "failure_signature": failure_signature,
                     "source": "executor",
                 },
-            )
-            job = self._artifact_store.get_job(job_id)
-            self._print_stage_trace(
-                event="execution_failed_without_repair",
-                job_id=job.id,
-                stage=WorkflowStage.EXECUTION,
-                status=AgentEventStatus.FAILED,
-                iteration_count=job.iteration_count,
-                summary="Тесты упали, автоисправление отключено",
-                extra={"execution_id": str(execution_result.execution_id)},
             )
             return self._result(job_id, "auto_repair_disabled")
 
@@ -854,23 +871,6 @@ class PipelineOrchestrator:
                 "source": analysis["source"],
             },
         )
-
-        # Hard limit on repair cycles: if we reached strategy level > 2 and still failing, 
-        # accept current version as final to avoid infinite loops and ensure code delivery.
-        if repair_brief.strategy_level > 2:
-            logger.warning("orchestrator_repair_bypass job_id=%s: strategy_level > 2, accepting failing code as final", job_id)
-            self._transition(
-                job_id,
-                next_stage=WorkflowStage.COMPLETED,
-                status=AgentEventStatus.COMPLETED,
-                summary="Достигнут предел попыток исправления. Код выдан 'как есть' (best effort).",
-                payload={
-                    "execution_id": str(execution_result.execution_id), 
-                    "partial_failure": True,
-                    "failure_signature": analysis["failure_signature"]
-                },
-            )
-            return self._result(job_id, "pipeline_completed")
 
         if repair_brief.suspected_root_cause == RootCause.CODE:
             stop_reason = self._schedule_iteration(
@@ -995,10 +995,12 @@ class PipelineOrchestrator:
             self._freeze_for_repair_clarification(job_id, task, contract, repair_brief)
             return self._result(job_id, "waiting_user_clarification")
 
+        stop_reason = "executor_runtime_mismatch" if analysis["executor_runtime_mismatch"] else "executor_root_cause"
         self._abort(
             job_id,
             stage=WorkflowStage.REPAIR_ANALYSIS,
             summary="Проблема классифицирована как executor/runtime и не может быть решена автоматически",
+            stop_reason=stop_reason,
             payload={
                 "root_cause": repair_brief.suspected_root_cause.value,
                 "failure_signature": analysis["failure_signature"],
@@ -1006,9 +1008,7 @@ class PipelineOrchestrator:
                 "source": analysis["source"],
             },
         )
-        if analysis["executor_runtime_mismatch"]:
-            return self._result(job_id, "executor_runtime_mismatch")
-        return self._result(job_id, "executor_root_cause")
+        return self._result(job_id, stop_reason)
 
     def _run_repair_generation(self, job_id: UUID | str, task: TaskEnvelope) -> OrchestrationResult | None:
         self._mark_stage_started(job_id, WorkflowStage.REPAIR_GENERATION, "Orchestrator запускает Coder по RepairBrief")
@@ -1579,27 +1579,14 @@ class PipelineOrchestrator:
             created_at=asked_at,
         )
         self._artifact_store.save_artifact(job_id, self._config.clarification_artifact_type, request)
-        self._artifact_store.update_job(
-            job_id,
-            status=AgentEventStatus.WAITING_USER_CLARIFICATION,
-            current_stage=WorkflowStage.USER_CLARIFICATION,
-        )
-        self._artifact_store.append_event(
+        self._terminal_transition(
             job_id,
             stage=WorkflowStage.USER_CLARIFICATION,
             status=AgentEventStatus.WAITING_USER_CLARIFICATION,
+            stop_reason="waiting_user_clarification",
             summary="Автоматический repair-анализ запросил уточнения пользователя",
             payload={"clarification_id": str(request.clarification_id), "repair_brief_id": str(repair_brief.repair_brief_id)},
-        )
-        job = self._artifact_store.get_job(job_id)
-        self._print_stage_trace(
-            event="waiting_user_clarification",
-            job_id=job.id,
-            stage=WorkflowStage.USER_CLARIFICATION,
-            status=AgentEventStatus.WAITING_USER_CLARIFICATION,
-            iteration_count=job.iteration_count,
-            summary="Автоматический repair-анализ запросил уточнения пользователя",
-            extra={"clarification_id": str(request.clarification_id), "repair_brief_id": str(repair_brief.repair_brief_id)},
+            created_at=asked_at,
         )
 
     def _freeze_for_stagnation_clarification(
@@ -1640,27 +1627,14 @@ class PipelineOrchestrator:
             created_at=asked_at,
         )
         self._artifact_store.save_artifact(job_id, self._config.clarification_artifact_type, request)
-        self._artifact_store.update_job(
-            job_id,
-            status=AgentEventStatus.WAITING_USER_CLARIFICATION,
-            current_stage=WorkflowStage.USER_CLARIFICATION,
-        )
-        self._artifact_store.append_event(
+        self._terminal_transition(
             job_id,
             stage=WorkflowStage.USER_CLARIFICATION,
             status=AgentEventStatus.WAITING_USER_CLARIFICATION,
+            stop_reason="waiting_user_clarification",
             summary="Test plan стагнирует после смены контракта — pipeline запрашивает уточнения",
             payload={"clarification_id": str(request.clarification_id), "source": "test_plan_stagnation_guard"},
-        )
-        job = self._artifact_store.get_job(job_id)
-        self._print_stage_trace(
-            event="waiting_user_clarification",
-            job_id=job.id,
-            stage=WorkflowStage.USER_CLARIFICATION,
-            status=AgentEventStatus.WAITING_USER_CLARIFICATION,
-            iteration_count=job.iteration_count,
-            summary="Test plan стагнирует после смены контракта — pipeline запрашивает уточнения",
-            extra={"clarification_id": str(request.clarification_id), "source": "test_plan_stagnation_guard"},
+            created_at=asked_at,
         )
 
     def _stagnation_questions_from_execution(self, execution_result: ExecutionResult) -> list[str]:
@@ -2274,6 +2248,7 @@ class PipelineOrchestrator:
             job_id,
             status=AgentEventStatus.IN_PROGRESS,
             current_stage=stage,
+            stop_reason="",
             updated_at=_utcnow(),
         )
         self._artifact_store.append_event(
@@ -2312,6 +2287,7 @@ class PipelineOrchestrator:
             current_stage=next_stage,
             iteration_count=iteration_count,
             complexity_level=complexity_level,
+            stop_reason="" if status not in TERMINAL_JOB_STATUSES else None,
             updated_at=_utcnow(),
         )
         self._artifact_store.append_event(
@@ -2352,6 +2328,7 @@ class PipelineOrchestrator:
             self._abort(
                 job_id,
                 stage=job.current_stage,
+                stop_reason="total_iteration_limit_exhausted",
                 summary=(
                     f"Превышен max_total_iterations={complexity.max_total_iterations}, "
                     "pipeline остановлен"
@@ -2367,6 +2344,7 @@ class PipelineOrchestrator:
             self._abort(
                 job_id,
                 stage=job.current_stage,
+                stop_reason="code_repair_limit_exhausted",
                 summary="Превышен лимит code repair итераций",
                 payload={**abort_payload, "max_code_repairs": complexity.max_code_repairs},
             )
@@ -2375,6 +2353,7 @@ class PipelineOrchestrator:
             self._abort(
                 job_id,
                 stage=job.current_stage,
+                stop_reason="contract_regeneration_limit_exhausted",
                 summary="Превышен лимит регенераций контракта",
                 payload={**abort_payload, "max_contract_regenerations": complexity.max_contract_regenerations},
             )
@@ -2383,6 +2362,7 @@ class PipelineOrchestrator:
             self._abort(
                 job_id,
                 stage=job.current_stage,
+                stop_reason="test_regeneration_limit_exhausted",
                 summary="Превышен лимит регенераций тестов",
                 payload={**abort_payload, "max_test_regenerations": complexity.max_test_regenerations},
             )
@@ -2472,31 +2452,16 @@ class PipelineOrchestrator:
         *,
         stage: WorkflowStage,
         summary: str,
+        stop_reason: str,
         payload: dict[str, Any] | None = None,
     ) -> None:
-        self._artifact_store.update_job(
-            job_id,
-            status=AgentEventStatus.ABORTED,
-            current_stage=stage,
-            updated_at=_utcnow(),
-        )
-        self._artifact_store.append_event(
+        self._terminal_transition(
             job_id,
             stage=stage,
             status=AgentEventStatus.ABORTED,
+            stop_reason=stop_reason,
             summary=summary,
-            payload=payload or {},
-            created_at=_utcnow(),
-        )
-        job = self._artifact_store.get_job(job_id)
-        self._print_stage_trace(
-            event="job_aborted",
-            job_id=job.id,
-            stage=stage,
-            status=AgentEventStatus.ABORTED,
-            iteration_count=job.iteration_count,
-            summary=summary,
-            extra=payload,
+            payload=payload,
         )
 
     def _freeze_for_no_progress(
@@ -2536,15 +2501,11 @@ class PipelineOrchestrator:
             created_at=asked_at,
         )
         self._artifact_store.save_artifact(job_id, self._config.clarification_artifact_type, request)
-        self._artifact_store.update_job(
-            job_id,
-            status=AgentEventStatus.WAITING_USER_CLARIFICATION,
-            current_stage=WorkflowStage.USER_CLARIFICATION,
-        )
-        self._artifact_store.append_event(
+        self._terminal_transition(
             job_id,
             stage=WorkflowStage.USER_CLARIFICATION,
             status=AgentEventStatus.WAITING_USER_CLARIFICATION,
+            stop_reason="waiting_user_clarification",
             summary=summary,
             payload={
                 **payload,
@@ -2552,63 +2513,76 @@ class PipelineOrchestrator:
             },
             created_at=asked_at,
         )
-        job = self._artifact_store.get_job(job_id)
-        self._print_stage_trace(
-            event="waiting_user_clarification",
-            job_id=job.id,
-            stage=WorkflowStage.USER_CLARIFICATION,
-            status=AgentEventStatus.WAITING_USER_CLARIFICATION,
-            iteration_count=job.iteration_count,
-            summary=summary,
-            extra={
-                **payload,
-                "clarification_id": str(request.clarification_id),
-            },
-        )
 
     def _handle_stage_exception(self, job_id: UUID | str, stage: WorkflowStage, exc: Exception) -> None:
         logger.exception("orchestrator_stage_failed job_id=%s stage=%s", job_id, stage.value)
+        self._terminal_transition(
+            job_id,
+            stage=stage,
+            status=AgentEventStatus.FAILED,
+            stop_reason="stage_exception",
+            summary=f"Стадия {stage.value} завершилась исключением",
+            payload={"error": str(exc)},
+        )
+
+    def _terminal_transition(
+        self,
+        job_id: UUID | str,
+        *,
+        stage: WorkflowStage,
+        status: AgentEventStatus,
+        stop_reason: str,
+        summary: str,
+        payload: dict[str, Any] | None = None,
+        created_at: datetime | None = None,
+    ) -> None:
+        if status not in TERMINAL_JOB_STATUSES:
+            raise ValueError(f"{status.value} is not a terminal job status")
+        event_payload = {"stop_reason": stop_reason, **(payload or {})}
+        timestamp = _utcnow() if created_at is None else created_at
         self._artifact_store.update_job(
             job_id,
-            status=AgentEventStatus.FAILED,
+            status=status,
             current_stage=stage,
-            updated_at=_utcnow(),
+            stop_reason=stop_reason,
+            updated_at=timestamp,
         )
         self._artifact_store.append_event(
             job_id,
             stage=stage,
-            status=AgentEventStatus.FAILED,
-            summary=f"Стадия {stage.value} завершилась исключением",
-            payload={"error": str(exc)},
-            created_at=_utcnow(),
+            status=status,
+            summary=summary,
+            payload=event_payload,
+            created_at=timestamp,
         )
         job = self._artifact_store.get_job(job_id)
         self._print_stage_trace(
-            event="stage_exception",
+            event="job_terminal",
             job_id=job.id,
             stage=stage,
-            status=AgentEventStatus.FAILED,
+            status=status,
             iteration_count=job.iteration_count,
-            summary=f"Стадия {stage.value} завершилась исключением",
-            extra={"error": str(exc)},
+            summary=summary,
+            extra=event_payload,
         )
 
     def _result(self, job_id: UUID | str, stop_reason: str) -> OrchestrationResult:
         job = self._artifact_store.get_job(job_id)
+        effective_stop_reason = job.stop_reason or stop_reason
         self._print_stage_trace(
             event="job_result",
             job_id=job.id,
             stage=job.current_stage,
             status=job.status,
             iteration_count=job.iteration_count,
-            summary=f"Pipeline остановлен с причиной {stop_reason}",
+            summary=f"Pipeline остановлен с причиной {effective_stop_reason}",
         )
         return OrchestrationResult(
             job_id=job.id,
             status=job.status,
             current_stage=job.current_stage,
             iteration_count=job.iteration_count,
-            stop_reason=stop_reason,
+            stop_reason=effective_stop_reason,
         )
 
     def _print_stage_trace(

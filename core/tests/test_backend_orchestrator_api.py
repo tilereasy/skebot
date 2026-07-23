@@ -10,7 +10,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from backend_orchestrator.main import app
-from skebot_core.artifact_store import ArtifactStoreConfig, SQLiteArtifactStore
+from skebot_core.artifact_store import ArtifactStoreConfig, ArtifactStoreNotFoundError, SQLiteArtifactStore
 from skebot_core.orchestrator import OrchestrationResult
 from skebot_core.schemas import (
     AgentEventStatus,
@@ -28,9 +28,16 @@ from skebot_core.schemas import (
 
 
 class FakeOrchestrator:
-    def __init__(self) -> None:
+    def __init__(self, artifact_store: SQLiteArtifactStore) -> None:
+        self._artifact_store = artifact_store
         self.start_calls: list[TaskEnvelope] = []
         self.next_result: OrchestrationResult | None = None
+
+    def _ensure_session(self, task: TaskEnvelope) -> None:
+        try:
+            self._artifact_store.get_session(task.session_id)
+        except ArtifactStoreNotFoundError:
+            self._artifact_store.create_session(task.ui_settings, session_id=task.session_id, created_at=task.created_at)
 
     def start_job(self, task: TaskEnvelope) -> OrchestrationResult:
         self.start_calls.append(task)
@@ -42,6 +49,16 @@ class FakeOrchestrator:
             current_stage=WorkflowStage.COMPLETED,
             iteration_count=0,
             stop_reason="pipeline_completed",
+        )
+
+    def resume_job(self, job_id: str) -> OrchestrationResult:
+        job = self._artifact_store.get_job(job_id)
+        return OrchestrationResult(
+            job_id=job.id,
+            status=job.status,
+            current_stage=job.current_stage,
+            iteration_count=job.iteration_count,
+            stop_reason=job.stop_reason,
         )
 
 
@@ -102,7 +119,7 @@ class BackendOrchestratorApiTest(unittest.TestCase):
         self._original_orchestrator = app.state.orchestrator
         self._original_artifact_store = app.state.artifact_store
         self._original_suggestion_generator = app.state.suggestion_generator
-        self._fake_orchestrator = FakeOrchestrator()
+        self._fake_orchestrator = FakeOrchestrator(self._store)
         self._fake_suggestion_generator = FakeSuggestionGenerator()
         app.state.orchestrator = self._fake_orchestrator
         app.state.artifact_store = self._store
@@ -169,18 +186,18 @@ class BackendOrchestratorApiTest(unittest.TestCase):
         response = self._client.post("/pipeline/run", json=payload)
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(len(self._fake_orchestrator.start_calls), 1)
-        self.assertEqual(self._fake_orchestrator.start_calls[0].task_id, TaskEnvelope.model_validate(payload).task_id)
-        self.assertEqual(
-            response.json(),
-            {
-                "job_id": response.json()["job_id"],
-                "status": "completed",
-                "current_stage": "completed",
-                "iteration_count": 0,
-                "stop_reason": "pipeline_completed",
-            },
-        )
+        body = response.json()
+        self.assertEqual(body["status"], "pending")
+        self.assertEqual(body["current_stage"], "task_intake")
+        self.assertEqual(body["iteration_count"], 0)
+        self.assertEqual(body["stop_reason"], "")
+
+        history_response = self._client.get(f"/jobs/{body['job_id']}/history")
+        self.assertEqual(history_response.status_code, 200)
+        job_state = history_response.json()["job"]
+        self.assertEqual(body["status"], job_state["status"])
+        self.assertEqual(body["current_stage"], job_state["current_stage"])
+        self.assertEqual(body["stop_reason"], job_state["stop_reason"])
 
     def test_jobs_run_alias_keeps_backward_compatibility(self) -> None:
         payload = self._task_payload()
@@ -188,9 +205,9 @@ class BackendOrchestratorApiTest(unittest.TestCase):
         response = self._client.post("/jobs/run", json=payload)
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["status"], "completed")
-        self.assertEqual(response.json()["current_stage"], "completed")
-        self.assertEqual(len(self._fake_orchestrator.start_calls), 1)
+        self.assertEqual(response.json()["status"], "pending")
+        self.assertEqual(response.json()["current_stage"], "task_intake")
+        self.assertEqual(response.json()["stop_reason"], "")
 
     def _seed_generate_job(
         self,
@@ -205,6 +222,7 @@ class BackendOrchestratorApiTest(unittest.TestCase):
             task.session_id,
             status=AgentEventStatus.COMPLETED if include_code_candidate else AgentEventStatus.WAITING_USER_CLARIFICATION,
             current_stage=WorkflowStage.COMPLETED if include_code_candidate else WorkflowStage.USER_CLARIFICATION,
+            stop_reason="pipeline_completed" if include_code_candidate else "waiting_user_clarification",
             complexity_level=ComplexityLevel(COMPLEXITY_ESTIMATE_EXAMPLE["level"]),
         )
         self._store.save_artifact(job.id, "task_envelope", task, version=1)

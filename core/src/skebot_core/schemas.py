@@ -434,6 +434,7 @@ class AgentEventStatus(StrEnum):
     IN_PROGRESS = "in_progress"
     COMPLETED = "completed"
     FAILED = "failed"
+    WARNING = "warning"
     WAITING_USER = "waiting_user"
     WAITING_USER_CLARIFICATION = "waiting_user_clarification"
     ABORTED = "aborted"

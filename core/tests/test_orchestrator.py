@@ -57,6 +57,15 @@ class FailingLLMAdapter:
         raise LLMRequestError("offline")
 
 
+class NoopLuaValidator:
+    class Result:
+        syntax_ok = True
+        errors: list[str] = []
+
+    def validate(self, code: str):
+        return self.Result()
+
+
 class LocalExecutorClient:
     def __init__(self, store: SQLiteArtifactStore, workdir_root: str, *, lua_binary: str, luac_binary: str) -> None:
         self._service = ExecutorService(
@@ -142,6 +151,7 @@ class FakeCoder:
         contract=None,
         retrieval_hints=None,
         edit_context,
+        temperature=None,
         job_id=None,
     ):
         candidate = CodeCandidate(
@@ -192,6 +202,7 @@ class NoopRepairCoder(FakeCoder):
         contract=None,
         retrieval_hints=None,
         edit_context,
+        temperature=None,
         job_id=None,
     ):
         candidate = CodeCandidate(
@@ -273,6 +284,46 @@ class FakeExecutorClient:
         return result
 
 
+class AlwaysFailExecutorClient(FakeExecutorClient):
+    def execute(self, request_payload: ExecuteRequest) -> ExecutionResult:
+        self._calls += 1
+        result = ExecutionResult(
+            execution_id=uuid4(),
+            code_candidate_id=request_payload.code_candidate.code_candidate_id,
+            test_suite_id=request_payload.test_suite.test_suite_id,
+            status=ExecutionStatus.FAILED,
+            tests_total=2,
+            tests_passed=1,
+            tests_failed=1,
+            runtime_errors=[
+                RuntimeErrorEntry(
+                    case_id="TP-001",
+                    message="attempt to index a nil value",
+                    stderr_excerpt="attempt to index a nil value",
+                )
+            ],
+            failures=[],
+            stdout="PASS TP-002 Пустой массив\nSUMMARY passed=1 failed=1 total=2",
+            stderr="FAIL TP-001 Базовый happy path: attempt to index a nil value",
+            duration_ms=14,
+        )
+        if request_payload.job_id is not None:
+            self._store.save_execution_run(request_payload.job_id, result)
+            self._store.append_event(
+                request_payload.job_id,
+                stage=WorkflowStage.EXECUTION,
+                status=AgentEventStatus.FAILED,
+                summary="Fake executor completed call",
+                payload={"execution_id": str(result.execution_id), "status": result.status.value},
+            )
+            self._store.update_job(
+                request_payload.job_id,
+                status=AgentEventStatus.FAILED,
+                current_stage=WorkflowStage.EXECUTION,
+            )
+        return result
+
+
 class FakeRuntimeMismatchExecutorClient:
     def __init__(self, store: SQLiteArtifactStore) -> None:
         self._store = store
@@ -329,12 +380,48 @@ class FakeRuntimeMismatchExecutorClient:
         return result
 
 
+class FakeLintFailureExecutorClient:
+    def __init__(self, store: SQLiteArtifactStore) -> None:
+        self._store = store
+
+    def execute(self, request_payload: ExecuteRequest) -> ExecutionResult:
+        result = ExecutionResult(
+            execution_id=uuid4(),
+            code_candidate_id=request_payload.code_candidate.code_candidate_id,
+            test_suite_id=uuid4(),
+            status=ExecutionStatus.FAILED,
+            tests_total=1,
+            tests_passed=0,
+            tests_failed=1,
+            runtime_errors=[
+                RuntimeErrorEntry(
+                    case_id="lint",
+                    message="luac failed",
+                    stderr_excerpt="syntax error near '}'",
+                )
+            ],
+            failures=[],
+            stdout="",
+            stderr="syntax error near '}'",
+            duration_ms=3,
+        )
+        if request_payload.job_id is not None:
+            self._store.save_execution_run(request_payload.job_id, result)
+        return result
+
+
+class RaisingCoder(FakeCoder):
+    def generate_from_contract(self, contract: Contract, *, retrieval_hints=None, edit_context=None, job_id=None):
+        raise RuntimeError("coder exploded")
+
+
 class SimpleTestPlanner:
     def __init__(self, store: SQLiteArtifactStore) -> None:
         self._store = store
 
-    def build_test_plan(self, contract: Contract, *, regeneration_brief=None, job_id=None) -> TestPlan:
+    def build_test_plan(self, contract: Contract, *, regeneration_brief=None, job_id=None, temperature=None) -> TestPlan:
         _ = regeneration_brief
+        _ = temperature
         payload = copy.deepcopy(TEST_PLAN_EXAMPLE)
         payload["contract_id"] = str(contract.contract_id)
         payload["test_plan_id"] = str(uuid4())
@@ -373,6 +460,7 @@ def make_task(**overrides) -> TaskEnvelope:
     payload = copy.deepcopy(TASK_ENVELOPE_EXAMPLE)
     payload["task_id"] = str(uuid4())
     payload["session_id"] = str(uuid4())
+    payload["ui_settings"]["fast_mode"] = False
     payload.update(overrides)
     return TaskEnvelope.model_validate(payload)
 
@@ -387,6 +475,7 @@ def make_time_clarification_task() -> TaskEnvelope:
     payload = copy.deepcopy(TASK_ENVELOPE_EXAMPLE)
     payload["task_id"] = str(uuid4())
     payload["session_id"] = str(uuid4())
+    payload["ui_settings"]["fast_mode"] = False
     payload["user_prompt"] = "Сконвертируй время createdAt"
     payload["context"]["runtime_payload"] = {"wf": {"vars": {"createdAt": 1710000000}}}
     return TaskEnvelope.model_validate(payload)
@@ -402,6 +491,18 @@ class PipelineOrchestratorTest(unittest.TestCase):
         self.workdir_root = str(Path(self._tempdir.name) / "executor-workdir")
         self._invocation_log = Path(self._tempdir.name) / "executor-binaries.log"
         self.lua_binary, self.luac_binary = self._make_fake_lua55_binaries()
+
+    def assertTerminalStateMatches(self, result, *, expected_status, expected_stage, expected_stop_reason) -> None:
+        history = self.store.get_job_history(result.job_id)
+        self.assertEqual(result.status, expected_status)
+        self.assertEqual(result.current_stage, expected_stage)
+        self.assertEqual(result.stop_reason, expected_stop_reason)
+        self.assertEqual(history.job.status, expected_status)
+        self.assertEqual(history.job.current_stage, expected_stage)
+        self.assertEqual(history.job.stop_reason, expected_stop_reason)
+        self.assertEqual(history.events[-1].status, expected_status)
+        self.assertEqual(history.events[-1].stage, expected_stage)
+        self.assertEqual(history.events[-1].payload_json["stop_reason"], expected_stop_reason)
 
     def test_runs_full_pipeline_to_completion_with_real_roles(self) -> None:
         adapter = FailingLLMAdapter()
@@ -419,7 +520,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
                 lua_binary=str(self.lua_binary),
                 luac_binary=str(self.luac_binary),
             ),
-            lua_validator=None,
+            lua_validator=NoopLuaValidator(),
         )
         task = make_task()
 
@@ -428,6 +529,12 @@ class PipelineOrchestratorTest(unittest.TestCase):
 
         self.assertEqual(result.current_stage, WorkflowStage.COMPLETED)
         self.assertEqual(result.status, AgentEventStatus.COMPLETED)
+        self.assertTerminalStateMatches(
+            result,
+            expected_status=AgentEventStatus.COMPLETED,
+            expected_stage=WorkflowStage.COMPLETED,
+            expected_stop_reason="pipeline_completed",
+        )
         self.assertEqual(history.job.current_stage, WorkflowStage.COMPLETED)
         self.assertEqual(len(history.execution_runs), 1)
         self.assertEqual(history.execution_runs[0].status, ExecutionStatus.PASSED)
@@ -457,7 +564,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
                 lua_binary=str(self.lua_binary),
                 luac_binary=str(self.luac_binary),
             ),
-            lua_validator=None,
+            lua_validator=NoopLuaValidator(),
         )
         task = make_time_clarification_task()
 
@@ -466,6 +573,12 @@ class PipelineOrchestratorTest(unittest.TestCase):
 
         self.assertEqual(result.current_stage, WorkflowStage.USER_CLARIFICATION)
         self.assertEqual(result.status, AgentEventStatus.WAITING_USER_CLARIFICATION)
+        self.assertTerminalStateMatches(
+            result,
+            expected_status=AgentEventStatus.WAITING_USER_CLARIFICATION,
+            expected_stage=WorkflowStage.USER_CLARIFICATION,
+            expected_stop_reason="waiting_user_clarification",
+        )
         self.assertEqual(len(history.clarifications), 1)
         self.assertIn("В какой формат нужно конвертировать время", history.clarifications[0].entries[0].question)
 
@@ -488,7 +601,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
                 lua_binary=str(self.lua_binary),
                 luac_binary=str(self.luac_binary),
             ),
-            lua_validator=None,
+            lua_validator=NoopLuaValidator(),
         )
         task = make_task()
 
@@ -520,7 +633,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
             coder=FakeCoder(self.store),
             tester=Tester(artifact_store=self.store),
             executor_client=FakeExecutorClient(self.store),
-            lua_validator=None,
+            lua_validator=NoopLuaValidator(),
         )
         task = make_task()
 
@@ -551,7 +664,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
             coder=RobustCoder(self.store),
             tester=Tester(artifact_store=self.store),
             executor_client=FakeRuntimeMismatchExecutorClient(self.store),
-            lua_validator=None,
+            lua_validator=NoopLuaValidator(),
         )
         task = make_task()
 
@@ -563,6 +676,12 @@ class PipelineOrchestratorTest(unittest.TestCase):
         self.assertEqual(result.status, AgentEventStatus.ABORTED)
         self.assertEqual(result.current_stage, WorkflowStage.REPAIR_ANALYSIS)
         self.assertEqual(result.stop_reason, "executor_runtime_mismatch")
+        self.assertTerminalStateMatches(
+            result,
+            expected_status=AgentEventStatus.ABORTED,
+            expected_stage=WorkflowStage.REPAIR_ANALYSIS,
+            expected_stop_reason="executor_runtime_mismatch",
+        )
         self.assertEqual(len(code_candidates), 1)
         self.assertEqual(repair_briefs[-1].payload_json["suspected_root_cause"], RootCause.EXECUTOR.value)
         self.assertEqual(history.events[-1].payload_json["source"], "runtime_diagnostics")
@@ -578,7 +697,7 @@ class PipelineOrchestratorTest(unittest.TestCase):
             coder=FakeCoder(self.store),
             tester=Tester(artifact_store=self.store),
             executor_client=FakeExecutorClient(self.store),
-            lua_validator=None,
+            lua_validator=NoopLuaValidator(),
         )
         task = make_task()
         session = self.store.create_session(task.ui_settings, session_id=task.session_id, created_at=task.created_at)
@@ -680,8 +799,8 @@ class PipelineOrchestratorTest(unittest.TestCase):
             test_plan_reviewer=ApprovingTestPlanReviewer(self.store),
             coder=NoopRepairCoder(self.store),
             tester=Tester(artifact_store=self.store),
-            executor_client=FakeExecutorClient(self.store),
-            lua_validator=None,
+            executor_client=AlwaysFailExecutorClient(self.store),
+            lua_validator=NoopLuaValidator(),
         )
         task = make_task()
 
@@ -691,10 +810,88 @@ class PipelineOrchestratorTest(unittest.TestCase):
         self.assertEqual(result.current_stage, WorkflowStage.REPAIR_ANALYSIS)
         self.assertEqual(result.status, AgentEventStatus.ABORTED)
         self.assertEqual(result.stop_reason, "code_repair_limit_exhausted")
-        self.assertEqual(len(history.execution_runs), 1)
+        self.assertTerminalStateMatches(
+            result,
+            expected_status=AgentEventStatus.ABORTED,
+            expected_stage=WorkflowStage.REPAIR_ANALYSIS,
+            expected_stop_reason="code_repair_limit_exhausted",
+        )
+        self.assertEqual(len(history.execution_runs), 2)
         self.assertEqual(history.events[-1].payload_json["source"], "runtime_diagnostics")
         self.assertIn("failure_fingerprint", history.events[-1].payload_json)
         self.assertFalse(history.clarifications)
+
+    def test_auto_repair_disabled_persists_failed_terminal_state(self) -> None:
+        adapter = FailingLLMAdapter()
+        orchestrator = PipelineOrchestrator(
+            artifact_store=self.store,
+            contract_builder=ContractBuilder(adapter, artifact_store=self.store),
+            contract_reviewer=FakeContractReviewer(self.store, decisions=[ReviewDecisionType.APPROVE]),
+            test_planner=TestPlanner(adapter, artifact_store=self.store),
+            test_plan_reviewer=ApprovingTestPlanReviewer(self.store),
+            coder=FakeCoder(self.store),
+            tester=Tester(artifact_store=self.store),
+            executor_client=FakeExecutorClient(self.store),
+            lua_validator=NoopLuaValidator(),
+        )
+        task = make_task(ui_settings={**TASK_ENVELOPE_EXAMPLE["ui_settings"], "auto_repair": False, "fast_mode": False})
+
+        result = orchestrator.start_job(task)
+
+        self.assertTerminalStateMatches(
+            result,
+            expected_status=AgentEventStatus.FAILED,
+            expected_stage=WorkflowStage.EXECUTION,
+            expected_stop_reason="auto_repair_disabled",
+        )
+
+    def test_fast_lint_warning_persists_warning_terminal_state(self) -> None:
+        adapter = FailingLLMAdapter()
+        orchestrator = PipelineOrchestrator(
+            artifact_store=self.store,
+            contract_builder=ContractBuilder(adapter, artifact_store=self.store),
+            contract_reviewer=FakeContractReviewer(self.store, decisions=[ReviewDecisionType.APPROVE]),
+            test_planner=TestPlanner(adapter, artifact_store=self.store),
+            test_plan_reviewer=ApprovingTestPlanReviewer(self.store),
+            coder=FakeCoder(self.store),
+            tester=Tester(artifact_store=self.store),
+            executor_client=FakeLintFailureExecutorClient(self.store),
+            lua_validator=NoopLuaValidator(),
+        )
+        task = make_task(ui_settings={**TASK_ENVELOPE_EXAMPLE["ui_settings"], "auto_repair": False, "fast_mode": True})
+
+        result = orchestrator.start_job(task)
+
+        self.assertTerminalStateMatches(
+            result,
+            expected_status=AgentEventStatus.WARNING,
+            expected_stage=WorkflowStage.COMPLETED,
+            expected_stop_reason="fast_mode_lint_warn",
+        )
+
+    def test_stage_exception_persists_failed_terminal_state(self) -> None:
+        adapter = FailingLLMAdapter()
+        orchestrator = PipelineOrchestrator(
+            artifact_store=self.store,
+            contract_builder=ContractBuilder(adapter, artifact_store=self.store),
+            contract_reviewer=FakeContractReviewer(self.store, decisions=[ReviewDecisionType.APPROVE]),
+            test_planner=TestPlanner(adapter, artifact_store=self.store),
+            test_plan_reviewer=ApprovingTestPlanReviewer(self.store),
+            coder=RaisingCoder(self.store),
+            tester=Tester(artifact_store=self.store),
+            executor_client=FakeExecutorClient(self.store),
+            lua_validator=NoopLuaValidator(),
+        )
+        task = make_task(ui_settings={**TASK_ENVELOPE_EXAMPLE["ui_settings"], "fast_mode": True})
+
+        result = orchestrator.start_job(task)
+
+        self.assertTerminalStateMatches(
+            result,
+            expected_status=AgentEventStatus.FAILED,
+            expected_stage=WorkflowStage.CODE_GENERATION,
+            expected_stop_reason="stage_exception",
+        )
 
     def _make_fake_lua55_binaries(self, *, version: str = "Lua 5.5.0") -> tuple[Path, Path]:
         real_lua = shutil.which("lua")

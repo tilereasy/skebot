@@ -94,6 +94,7 @@ class StoredJob(StoreModel):
     current_stage: WorkflowStage
     iteration_count: NonNegativeInt
     complexity_level: ComplexityLevel | None = None
+    stop_reason: str = ""
     created_at: datetime
     updated_at: datetime
 
@@ -212,6 +213,7 @@ class SQLiteArtifactStore:
                     current_stage TEXT NOT NULL,
                     iteration_count INTEGER NOT NULL CHECK(iteration_count >= 0),
                     complexity_level TEXT,
+                    stop_reason TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
@@ -295,6 +297,13 @@ class SQLiteArtifactStore:
                 CREATE INDEX IF NOT EXISTS idx_clarification_entries_request_question_index ON clarification_entries(clarification_id, question_index);
                 """
             )
+            cursor = connection.execute("PRAGMA table_info(jobs)")
+            try:
+                columns = {row["name"] for row in cursor.fetchall()}
+            finally:
+                cursor.close()
+            if "stop_reason" not in columns:
+                connection.execute("ALTER TABLE jobs ADD COLUMN stop_reason TEXT NOT NULL DEFAULT ''")
 
     def create_session(
         self,
@@ -340,6 +349,7 @@ class SQLiteArtifactStore:
         current_stage: WorkflowStage = WorkflowStage.TASK_INTAKE,
         iteration_count: int = 0,
         complexity_level: ComplexityLevel | None = None,
+        stop_reason: str = "",
         job_id: UUID | str | None = None,
         created_at: datetime | None = None,
         updated_at: datetime | None = None,
@@ -353,6 +363,7 @@ class SQLiteArtifactStore:
             current_stage=current_stage,
             iteration_count=iteration_count,
             complexity_level=complexity_level,
+            stop_reason=stop_reason,
             created_at=created,
             updated_at=updated,
         )
@@ -361,9 +372,9 @@ class SQLiteArtifactStore:
                 """
                 INSERT INTO jobs (
                     id, session_id, status, current_stage, iteration_count,
-                    complexity_level, created_at, updated_at
+                    complexity_level, stop_reason, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(record.id),
@@ -372,6 +383,7 @@ class SQLiteArtifactStore:
                     record.current_stage.value,
                     record.iteration_count,
                     record.complexity_level.value if record.complexity_level else None,
+                    record.stop_reason,
                     record.created_at.isoformat(),
                     record.updated_at.isoformat(),
                 ),
@@ -386,6 +398,7 @@ class SQLiteArtifactStore:
         current_stage: WorkflowStage | None = None,
         iteration_count: int | None = None,
         complexity_level: ComplexityLevel | None = None,
+        stop_reason: str | None = None,
         updated_at: datetime | None = None,
     ) -> StoredJob:
         existing = self.get_job(job_id)
@@ -396,6 +409,7 @@ class SQLiteArtifactStore:
             current_stage=current_stage or existing.current_stage,
             iteration_count=existing.iteration_count if iteration_count is None else iteration_count,
             complexity_level=complexity_level if complexity_level is not None else existing.complexity_level,
+            stop_reason=existing.stop_reason if stop_reason is None else stop_reason,
             created_at=existing.created_at,
             updated_at=_ensure_datetime(updated_at),
         )
@@ -404,7 +418,7 @@ class SQLiteArtifactStore:
                 """
                 UPDATE jobs
                 SET status = ?, current_stage = ?, iteration_count = ?,
-                    complexity_level = ?, updated_at = ?
+                    complexity_level = ?, stop_reason = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -412,6 +426,7 @@ class SQLiteArtifactStore:
                     record.current_stage.value,
                     record.iteration_count,
                     record.complexity_level.value if record.complexity_level else None,
+                    record.stop_reason,
                     record.updated_at.isoformat(),
                     str(record.id),
                 ),
@@ -423,7 +438,7 @@ class SQLiteArtifactStore:
             row = connection.execute(
                 """
                 SELECT id, session_id, status, current_stage, iteration_count,
-                       complexity_level, created_at, updated_at
+                       complexity_level, stop_reason, created_at, updated_at
                 FROM jobs
                 WHERE id = ?
                 """,
@@ -438,7 +453,7 @@ class SQLiteArtifactStore:
             rows = connection.execute(
                 """
                 SELECT id, session_id, status, current_stage, iteration_count,
-                       complexity_level, created_at, updated_at
+                       complexity_level, stop_reason, created_at, updated_at
                 FROM jobs
                 WHERE session_id = ?
                 ORDER BY created_at ASC
@@ -922,6 +937,7 @@ class SQLiteArtifactStore:
             current_stage=row["current_stage"],
             iteration_count=row["iteration_count"],
             complexity_level=row["complexity_level"],
+            stop_reason=row["stop_reason"] or "",
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
