@@ -218,6 +218,97 @@ class ExecutorServiceTest(unittest.TestCase):
         self.assertEqual(result.tests_failed, 2)
         self.assertTrue(all("timed out" in item.message.casefold() for item in result.runtime_errors))
 
+    def test_materialize_suite_accepts_nested_relative_paths(self) -> None:
+        workdir = Path(self._tempdir.name) / "safe-workdir"
+        workdir.mkdir()
+        service = ExecutorService(config=self.config)
+        suite = self._make_suite(
+            entrypoint="tests/nested/run_tests.lua",
+            files={
+                "tests/nested/run_tests.lua": "print('ok')",
+                "tests/helpers/runtime_mock.lua": "return {}",
+            },
+        )
+
+        service._materialize_suite(suite, workdir)
+
+        self.assertEqual((workdir / "tests/nested/run_tests.lua").read_text(encoding="utf-8"), "print('ok')")
+        self.assertEqual((workdir / "tests/helpers/runtime_mock.lua").read_text(encoding="utf-8"), "return {}")
+
+    def test_materialize_suite_rejects_linux_traversal_file_paths(self) -> None:
+        service = ExecutorService(config=self.config)
+        outside_file = Path(self._tempdir.name) / "skebot-executor-escape.lua"
+        malicious_paths = [
+            str(outside_file),
+            "../skebot-executor-escape.lua",
+            "tests/../../skebot-executor-escape.lua",
+            "tests//skebot-executor-escape.lua",
+            "tests/skebot-executor-escape.lua/",
+        ]
+
+        for index, malicious_path in enumerate(malicious_paths):
+            with self.subTest(path=malicious_path):
+                workdir = Path(self._tempdir.name) / f"unsafe-workdir-{index}"
+                workdir.mkdir()
+                suite = self._make_suite(
+                    entrypoint="run_tests.lua",
+                    files={
+                        "run_tests.lua": "print('ok')",
+                        malicious_path: "outside = true",
+                    },
+                )
+
+                with self.assertRaises(ExecutionPreparationError):
+                    service._materialize_suite(suite, workdir)
+
+                self.assertFalse(outside_file.exists())
+
+    def test_materialize_suite_rejects_linux_traversal_entrypoints(self) -> None:
+        service = ExecutorService(config=self.config)
+        outside_entrypoint = Path(self._tempdir.name) / "skebot-entrypoint-escape.lua"
+        malicious_entrypoints = [
+            str(outside_entrypoint),
+            "../skebot-entrypoint-escape.lua",
+            "tests/../../skebot-entrypoint-escape.lua",
+            "tests//skebot-entrypoint-escape.lua",
+            "tests/skebot-entrypoint-escape.lua/",
+        ]
+
+        for index, malicious_entrypoint in enumerate(malicious_entrypoints):
+            with self.subTest(entrypoint=malicious_entrypoint):
+                workdir = Path(self._tempdir.name) / f"unsafe-entrypoint-{index}"
+                workdir.mkdir()
+                suite = self._make_suite(
+                    entrypoint=malicious_entrypoint,
+                    files={"run_tests.lua": "print('ok')"},
+                )
+
+                with self.assertRaises(ExecutionPreparationError):
+                    service._materialize_suite(suite, workdir)
+                self.assertFalse(outside_entrypoint.exists())
+
+    def test_materialize_suite_rejects_empty_paths_and_symlinks(self) -> None:
+        service = ExecutorService(config=self.config)
+        workdir = Path(self._tempdir.name) / "symlink-workdir"
+        workdir.mkdir()
+        outside_dir = Path(self._tempdir.name) / "outside"
+        outside_dir.mkdir()
+        (workdir / "linked").symlink_to(outside_dir, target_is_directory=True)
+        suite = self._make_suite(
+            entrypoint="run_tests.lua",
+            files={
+                "run_tests.lua": "print('ok')",
+                "linked/escape.lua": "outside = true",
+            },
+        )
+
+        with self.assertRaises(ExecutionPreparationError):
+            service._materialize_suite(suite, workdir)
+        with self.assertRaises(ExecutionPreparationError):
+            service._resolve_workdir_child(workdir, "", "GeneratedTestFile.path")
+
+        self.assertFalse((outside_dir / "escape.lua").exists())
+
     def test_executor_persists_execution_runs_and_events(self) -> None:
         store = SQLiteArtifactStore(
             ArtifactStoreConfig(database_path=str(Path(self._tempdir.name) / "artifact-store.sqlite3"))
@@ -293,6 +384,23 @@ class ExecutorServiceTest(unittest.TestCase):
         self._write_binary_wrapper(lua_wrapper, binary_name="lua5.5", real_binary=real_lua, version=version)
         self._write_binary_wrapper(luac_wrapper, binary_name="luac5.5", real_binary=real_luac, version=version)
         return lua_wrapper, luac_wrapper
+
+    def _make_suite(self, *, entrypoint: str, files: dict[str, str]) -> GeneratedTestSuite:
+        return GeneratedTestSuite(
+            test_suite_id=uuid4(),
+            test_plan_id=uuid4(),
+            version=1,
+            runtime="lua_lowcode_harness",
+            entrypoint=entrypoint,
+            files=[
+                GeneratedTestFile(
+                    path=path,
+                    kind=GeneratedTestFileKind.HELPER,
+                    content=content,
+                )
+                for path, content in files.items()
+            ],
+        )
 
     def _write_binary_wrapper(self, path: Path, *, binary_name: str, real_binary: str, version: str) -> None:
         path.write_text(

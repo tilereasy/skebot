@@ -113,6 +113,12 @@ class CommandOutcome:
     timed_out: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class SafeWorkdirPath:
+    relative_argument: str
+    target_path: Path
+
+
 class ExecutorService:
     """Materializes a per-job Lua sandbox and returns ExecutionResult."""
 
@@ -172,9 +178,10 @@ class ExecutorService:
             self._materialize_suite(request.test_suite, workdir)
             prepared = self._prepare_candidate(request.code_candidate, resolved_mode, workdir)
             preflight = self._run_preflight(prepared, workdir)
+            entrypoint = self._validate_suite_entrypoint(request.test_suite, workdir)
             command = [
                 self._config.lua_binary,
-                request.test_suite.entrypoint,
+                entrypoint.relative_argument,
                 prepared.entry_argument,
             ]
             outcome = self._run_command(
@@ -258,15 +265,56 @@ class ExecutorService:
         return workdir
 
     def _materialize_suite(self, test_suite: GeneratedTestSuite, workdir: Path) -> None:
-        paths = {item.path for item in test_suite.files}
-        if test_suite.entrypoint not in paths:
+        resolved_files = {
+            item.path: self._resolve_workdir_child(workdir, item.path, "GeneratedTestFile.path")
+            for item in test_suite.files
+        }
+        entrypoint = self._validate_suite_entrypoint(test_suite, workdir)
+        if entrypoint.relative_argument not in {item.relative_argument for item in resolved_files.values()}:
             raise ExecutionPreparationError(
                 f"GeneratedTestSuite does not contain entrypoint file {test_suite.entrypoint}"
             )
         for generated_file in test_suite.files:
-            target_path = workdir / generated_file.path
+            target_path = resolved_files[generated_file.path].target_path
+            if target_path.exists() and target_path.is_symlink():
+                raise ExecutionPreparationError(
+                    f"GeneratedTestFile.path {generated_file.path!r} resolves to a symlink"
+                )
             target_path.parent.mkdir(parents=True, exist_ok=True)
             target_path.write_text(generated_file.content, encoding="utf-8")
+
+    def _validate_suite_entrypoint(self, test_suite: GeneratedTestSuite, workdir: Path) -> SafeWorkdirPath:
+        return self._resolve_workdir_child(workdir, test_suite.entrypoint, "GeneratedTestSuite.entrypoint")
+
+    def _resolve_workdir_child(self, workdir: Path, raw_path: str, label: str) -> SafeWorkdirPath:
+        if raw_path == "":
+            raise ExecutionPreparationError(f"{label} must not be empty")
+        if raw_path.strip() != raw_path:
+            raise ExecutionPreparationError(f"{label} must not contain leading or trailing whitespace")
+        if raw_path.endswith("/") or "//" in raw_path:
+            raise ExecutionPreparationError(f"{label} must not contain empty path segments")
+
+        relative_path = Path(raw_path)
+        if relative_path.is_absolute():
+            raise ExecutionPreparationError(f"{label} must be relative to the executor workdir")
+        if relative_path == Path(".") or any(part in {"", ".", ".."} for part in relative_path.parts):
+            raise ExecutionPreparationError(f"{label} must not contain empty, current, or parent path segments")
+
+        workdir_resolved = workdir.resolve(strict=True)
+        target_path = (workdir_resolved / relative_path).resolve(strict=False)
+        if not target_path.is_relative_to(workdir_resolved):
+            raise ExecutionPreparationError(f"{label} escapes the executor workdir")
+
+        current = workdir_resolved
+        for part in relative_path.parts:
+            current = current / part
+            if current.exists() and current.is_symlink():
+                raise ExecutionPreparationError(f"{label} must not reference symlinks")
+
+        return SafeWorkdirPath(
+            relative_argument=relative_path.as_posix(),
+            target_path=target_path,
+        )
 
     def _prepare_candidate(
         self,

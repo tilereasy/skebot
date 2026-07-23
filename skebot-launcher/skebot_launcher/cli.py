@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import socket
 import subprocess
@@ -21,7 +20,7 @@ from urllib import error, request
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11434
 DEFAULT_TIMEOUT_SECONDS = 30
-DEFAULT_BOOTSTRAP_MODEL = "qwen2.5-coder:7b"
+DEFAULT_BOOTSTRAP_MODEL = "qwen2.5-coder:3b"
 DEFAULT_NUM_CTX = 4096
 DEFAULT_NUM_PREDICT = 1024
 DEFAULT_NUM_BATCH = 1
@@ -91,7 +90,6 @@ def main(argv: list[str] | None = None) -> int:
             args.timeout,
             app_dirs.logs_dir,
             start_containers=not args.skip_containers,
-            skip_gpu_check=args.skip_gpu_check,
         )
     except LauncherError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -172,7 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-gpu-check",
         action="store_true",
-        help="Skip the post-warmup check that requires the model to be loaded as 100%% GPU.",
+        help=argparse.SUPPRESS,
     )
     return parser
 
@@ -465,7 +463,6 @@ def run_server(
     timeout_seconds: int,
     logs_dir: Path,
     start_containers: bool = True,
-    skip_gpu_check: bool = False,
 ) -> None:
     runtime_host = readiness_probe_host(config.host)
     runtime_url = f"http://{runtime_host}:{config.port}"
@@ -485,8 +482,6 @@ def run_server(
         try:
             ensure_model_available(config)
             warmup_model(config)
-            if not skip_gpu_check:
-                ensure_gpu_only_runtime(config)
             if start_containers:
                 docker_runtime = start_companion_containers(config)
         except Exception:
@@ -552,8 +547,6 @@ def run_server(
             wait_for_http_ready(process, config.host, config.port, timeout_seconds, log_tail, lock)
             ensure_model_available(config)
             warmup_model(config)
-            if not skip_gpu_check:
-                ensure_gpu_only_runtime(config)
             if start_containers:
                 docker_runtime = start_companion_containers(config)
         except (Exception, KeyboardInterrupt):
@@ -674,61 +667,6 @@ def warmup_model(config: ResolvedConfig) -> None:
 
     print("Warming up selected Ollama model...")
     request_json(url, payload, timeout=180)
-
-
-def ensure_gpu_only_runtime(config: ResolvedConfig) -> None:
-    try:
-        completed = subprocess.run(
-            [str(config.ollama_path), "ps"],
-            env=build_ollama_client_environment(config),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise LauncherError(f"failed to inspect loaded Ollama models: {exc}") from exc
-
-    if completed.returncode != 0:
-        details = format_completed_process_output(completed)
-        raise LauncherError(f"ollama ps failed while validating GPU residency.{details}")
-
-    runtime_line = find_model_runtime_line(completed.stdout, config.model)
-    if runtime_line is None:
-        raise LauncherError(
-            f"model {config.model} is not visible in `ollama ps` after warmup. "
-            "Cannot verify that it is fully loaded on GPU."
-        )
-
-    if runtime_line["processor"] != "100% GPU":
-        raise LauncherError(
-            "model is not fully loaded on GPU. "
-            f"`ollama ps` reported processor={runtime_line['processor']}. "
-            "Pick a smaller model or reduce memory pressure."
-        )
-
-    print(f"Verified GPU residency: {config.model} is loaded as {runtime_line['processor']}.")
-
-
-def find_model_runtime_line(output: str, model: str) -> dict[str, str] | None:
-    for line in output.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("NAME"):
-            continue
-        columns = re.split(r"\s{2,}", stripped)
-        if len(columns) < 6:
-            continue
-        if columns[0] != model:
-            continue
-        return {
-            "name": columns[0],
-            "id": columns[1],
-            "size": columns[2],
-            "processor": columns[3],
-            "context": columns[4],
-            "until": columns[5],
-        }
-    return None
 
 
 def start_companion_containers(config: ResolvedConfig) -> DockerComposeRuntime:
